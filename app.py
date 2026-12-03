@@ -381,7 +381,7 @@ def get_live_nse_price(ticker: str) -> float:
 # ==============================================================================
 
 if "debug_logs" not in st.session_state:
-    st.session_state.debug_logs = {"step1_payload": {}, "step2_payload": {}, "consensus_payload": {}, "scraper_status": []}l
+    st.session_state.debug_logs = {"step1_payload": {}, "step2_payload": {}, "consensus_payload": {}, "scraper_status": []}
 
 with st.sidebar:
     st.header("🔑 API & Safeguards")
