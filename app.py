@@ -349,12 +349,39 @@ def get_cached_or_live_metrics(ticker_symbol):
     except Exception as e:
         return {"ticker": ticker_symbol, "fundamentals": {"current_price": 0, "sector": "Unknown", "long_name": ticker_symbol}, "technicals": {}, "fundamental_score": 50, "fundamental_breakdown": {"Profitability": 70, "Growth": 70, "Financial health": 70, "Valuation": 70, "Management quality": 70}}
 
+def get_live_nse_price(ticker: str) -> float:
+    """Fetch latest NSE stock price reliably using yfinance with history fallback."""
+    sym = ticker.strip().upper()
+    try:
+        stock = yf.Ticker(sym)
+        price = 0.0
+
+        fast = getattr(stock, "fast_info", None)
+        if fast:
+            for attr in ("last_price", "regular_market_price", "previous_close"):
+                val = fast.get(attr) if isinstance(fast, dict) else getattr(fast, attr, None)
+                if val is not None and float(val) > 0:
+                    price = float(val)
+                    break
+
+        if price <= 0:
+            hist = stock.history(period="5d", interval="1d")
+            if hist is not None and not hist.empty and "Close" in hist:
+                closes = hist["Close"].dropna()
+                if not closes.empty:
+                    price = float(closes.iloc[-1])
+
+        return round(price, 2) if price > 0 else 0.0
+    except Exception as e:
+        logging.error(f"Live price fetch failed for {sym}: {e}")
+        return 0.0
+
 # ==============================================================================
 # SECTION 6: SESSION STATE & UI TABS LAYOUT
 # ==============================================================================
 
 if "debug_logs" not in st.session_state:
-    st.session_state.debug_logs = {"step1_payload": {}, "step2_payload": {}, "consensus_payload": {}, "scraper_status": []}
+    st.session_state.debug_logs = {"step1_payload": {}, "step2_payload": {}, "consensus_payload": {}, "scraper_status": []}l
 
 with st.sidebar:
     st.header("🔑 API & Safeguards")
@@ -504,6 +531,14 @@ with tab1:
                 extracted_tickers = list(dict.fromkeys([t.strip().upper() for t in parsed_tickers if isinstance(t, str) and t.strip()] + portfolio_tickers))
 
                 st.session_state.step1_tickers = extracted_tickers
+                step1_live_prices = {t: get_live_nse_price(t) for t in extracted_tickers}
+                st.session_state["step1_live_prices"] = step1_live_prices
+                st.markdown("#### 📈 Step 1 Live Price Check")
+                price_rows = [
+                    {"Ticker": t, "Live Price (₹)": p if p > 0 else "Unavailable"} 
+                    for t, p in step1_live_prices.items()
+                ]
+                st.dataframe(pd.DataFrame(price_rows), use_container_width=True)
                 progress_bar.progress(60)
                 status_text.markdown("📊 **Step 2/3:** Fetching live stock telemetry & applying self-reflection rules...")
 
