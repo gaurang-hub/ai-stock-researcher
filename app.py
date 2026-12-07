@@ -514,25 +514,68 @@ with tab1:
                 """
                 # Increased temperature to 0.7 for higher creativity and diversity across runs
                 res1 = client.chat.completions.create(model="openrouter/free", messages=[{"role": "user", "content": step1_prompt}], temperature=0.7)
-                raw_res1 = res1.choices[0].message.content or ""
-                
-                match1 = re.search(r'```json\s*(\{.*?\})\s*```', raw_res1, re.DOTALL)
-                if not match1:
-                    raise ValueError(f"LLM failed to return a valid JSON block in Step 1. Raw response:\n{raw_res1}")
-                
-                data1 = json.loads(match1.group(1))
-                # Capture reasoning from JSON or fallback keys, plus any narrative text outside the JSON block
-                narrative_outside_json = re.sub(r'```json\s*\{.*?\}\s*```', '', raw_res1, flags=re.DOTALL).strip()
-                json_reasoning = (
-                    data1.get("reasoning")
-                    or data1.get("analysis")
-                    or data1.get("thesis")
-                    or ""
-                ).strip()
+                raw_res1 = (res1.choices[0].message.content or "").strip()
 
-                full_step1_analysis = "\n\n".join(
-                    part for part in [json_reasoning, narrative_outside_json] if part
-                ) or raw_res1.strip()
+                # Retry once with a lower temperature if the model returned an empty response
+                if not raw_res1:
+                    retry_res1 = client.chat.completions.create(
+                        model="openrouter/free",
+                        messages=[{"role": "user", "content": step1_prompt}],
+                        temperature=0.3,
+                    )
+                    raw_res1 = (retry_res1.choices[0].message.content or "").strip()
+
+                if not raw_res1:
+                    raise ValueError(
+                        "LLM returned an empty response in Step 1 after retry. Try re-running or switching models."
+                    )
+
+                data1 = None
+
+                # 1. Look for a ```json ... ``` fenced block
+                match1 = re.search(r"```json\s*(\{.*?\})\s*```", raw_res1, re.DOTALL | re.IGNORECASE)
+                candidate_json = match1.group(1) if match1 else None
+
+                # 2. Fallback: look for the first top-level {...} object in the response
+                if not candidate_json:
+                    brace_match = re.search(r"(\{[\s\S]*\})", raw_res1)
+                    if brace_match:
+                        candidate_json = brace_match.group(1)
+
+                if candidate_json:
+                    try:
+                        data1 = json.loads(candidate_json)
+                    except json.JSONDecodeError:
+                        data1 = None
+
+                if isinstance(data1, dict):
+                    narrative_outside_json = re.sub(
+                        r"```json\s*\{.*?\}\s*```", "", raw_res1, flags=re.DOTALL | re.IGNORECASE
+                    ).strip()
+                    json_reasoning = (
+                        data1.get("reasoning")
+                        or data1.get("analysis")
+                        or data1.get("thesis")
+                        or ""
+                    ).strip()
+
+                    full_step1_analysis = "\n\n".join(
+                        part for part in [json_reasoning, narrative_outside_json] if part
+                    ) or raw_res1
+
+                    raw_tickers = data1.get("tickers", [])
+                    parsed_tickers = raw_tickers if isinstance(raw_tickers, list) else []
+                else:
+                    # Fallback if model returned prose/unstructured text instead of valid JSON:
+                    # keep the full text as analysis and extract any .NS symbols found
+                    full_step1_analysis = raw_res1
+                    parsed_tickers = list(
+                        dict.fromkeys(re.findall(r"\b[A-Z0-9]{2,20}\.NS\b", raw_res1.upper()))
+                    )
+                    if not parsed_tickers:
+                        raise ValueError(
+                            f"LLM failed to return a valid JSON block or NSE tickers in Step 1. Raw response:\n{raw_res1}"
+                        )
 
                 st.session_state.step1_reasoning = full_step1_analysis
                 parsed_tickers = data1.get("tickers", [])
