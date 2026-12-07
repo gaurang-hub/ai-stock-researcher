@@ -422,6 +422,27 @@ tab1, tab2, tab3, tab4, tab5, tab6, tab7, tab8, tab9, tab10 = st.tabs([
 ])
 
 # --- TAB 1: DUAL-WORKFLOW RESEARCH ENGINE (BUTTON 1 & BUTTON 2) ---
+TICKER_ALIASES = {
+    "AYL.NS": "ASHOKLEY.NS",
+    "OLAE.NS": "OLAELEC.NS",
+    "ZOMATO.NS": "ETERNAL.NS",
+}
+
+
+def normalize_nse_ticker(ticker: str) -> str:
+    sym = str(ticker or "").strip().upper()
+    return TICKER_ALIASES.get(sym, sym)
+
+
+def is_valid_telemetry(item: dict) -> bool:
+    if not isinstance(item, dict):
+        return False
+    price = float((item.get("fundamentals") or {}).get("current_price") or 0)
+    technicals = item.get("technicals") or {}
+    has_trend = bool(technicals.get("trend_alignment") or technicals.get("ema_20"))
+    return price > 0 and has_trend
+
+
 with tab1:
     st.header("Institutional Quantitative Scan & Two-Step AI Research Engine")
 
@@ -433,14 +454,24 @@ with tab1:
 
     btn_col1, btn_col2 = st.columns(2)
     with btn_col1:
-        run_twostep_scan = st.button("🚀 Run 2-Step AI Research Scan (News Analysis -> Auto-Fetch -> 15 Recommendations)", type="primary", use_container_width=True)
+        run_twostep_scan = st.button(
+            "🚀 Run 2-Step AI Research Scan (News Analysis -> Auto-Fetch -> 15 Recommendations)",
+            type="primary",
+            use_container_width=True,
+        )
     with btn_col2:
-        run_consensus = st.button("🌍 Run Batched 10-Strategy Consensus Engine", type="secondary", use_container_width=True)
+        run_consensus = st.button(
+            "🌍 Run Batched 10-Strategy Consensus Engine",
+            type="secondary",
+            use_container_width=True,
+        )
 
     if "step1_tickers" not in st.session_state:
         st.session_state.step1_tickers = []
     if "step1_reasoning" not in st.session_state:
         st.session_state.step1_reasoning = ""
+    if "step1_live_prices" not in st.session_state:
+        st.session_state.step1_live_prices = {}
 
     # BUTTON 1: TWO-STEP AI RESEARCH SCAN (PORTFOLIO-AWARE & FULL NEWS CORPUS)
     if run_twostep_scan:
@@ -450,66 +481,77 @@ with tab1:
         else:
             status_text = st.empty()
             progress_bar = st.progress(0)
-            
-            # --- STEP 1 & STEP 2 AI RESEARCH ENGINE MODIFICATIONS (app.py) ---
+
             try:
                 status_text.markdown("📰 **Step 1/3:** Fetching news feeds & analyzing past AI self-reflection learnings...")
                 progress_bar.progress(15)
-                
+
                 news_headlines, _ = fetch_hybrid_news()
                 regime = detect_market_regime()
-                
-                # Retrieve past AI learnings & audit outcomes from database
+
                 db_learnings = get_db_learnings()
-                
+
                 conn = get_db_connection()
-                recent_recs_df = pd.read_sql_query("SELECT id, date, ticker, horizon, entry, target, stop_loss, outcome, reason FROM recommendations ORDER BY id DESC", conn)
-                completed_trades = pd.read_sql_query("SELECT ticker, outcome, reason FROM recommendations WHERE status = 'Closed'", conn)
+                recent_recs_df = pd.read_sql_query(
+                    "SELECT id, date, ticker, horizon, entry, target, stop_loss, outcome, reason FROM recommendations ORDER BY id DESC",
+                    conn,
+                )
+                completed_trades = pd.read_sql_query(
+                    "SELECT ticker, outcome, reason FROM recommendations WHERE status = 'Closed'",
+                    conn,
+                )
                 port_rows = conn.execute("SELECT ticker, qty, buy_price FROM portfolio").fetchall()
                 conn.close()
-                
-                current_portfolio = [{"ticker": r[0], "qty": r[1], "buy_price": r[2]} for r in port_rows]
-                
+
+                current_portfolio = [
+                    {"ticker": normalize_nse_ticker(r[0]), "qty": r[1], "buy_price": r[2]}
+                    for r in port_rows
+                ]
+
                 # AUTO-ANALYZE WIN/LOSS AUDIT DATA & UPDATE LEARNINGS
                 if not completed_trades.empty:
-                    wins = len(completed_trades[completed_trades['outcome'].str.contains('Win', na=False)])
-                    losses = len(completed_trades[completed_trades['outcome'].str.contains('Loss', na=False)])
+                    wins = len(completed_trades[completed_trades["outcome"].str.contains("Win", na=False)])
+                    losses = len(completed_trades[completed_trades["outcome"].str.contains("Loss", na=False)])
                     win_rate = (wins / (wins + losses) * 100) if (wins + losses) > 0 else 0
-                    
-                    analysis_note = f"\n\n[Auto-Analysis {datetime.date.today()}]: Total Closed Trades: {len(completed_trades)} | Wins: {wins} | Losses: {losses} | Win Rate: {win_rate:.1f}%. Prioritize setups matching winning patterns and avoid characteristics of closed losses."
+
+                    analysis_note = (
+                        f"\n\n[Auto-Analysis {datetime.date.today()}]: Total Closed Trades: {len(completed_trades)} "
+                        f"| Wins: {wins} | Losses: {losses} | Win Rate: {win_rate:.1f}%. "
+                        f"Prioritize setups matching winning patterns and avoid characteristics of closed losses."
+                    )
                     if analysis_note.strip() not in db_learnings:
                         db_learnings += analysis_note
                         set_db_learnings(db_learnings)
 
                 client = OpenAI(base_url="https://openrouter.ai/api/v1", api_key=openrouter_key)
-                
+
                 payload_step1 = {
                     "user_mandate": user_initial_context,
                     "market_regime": regime,
                     "ai_learnings_memory": db_learnings,
                     "current_portfolio": current_portfolio,
                     "news_headlines": news_headlines,
-                    "previous_active_recommendations": recent_recs_df.to_dict(orient="records")
+                    "previous_active_recommendations": recent_recs_df.to_dict(orient="records"),
                 }
                 st.session_state.debug_logs["step1_payload"] = payload_step1
-                
+
                 step1_prompt = f"""
                 You are an expert Lead Quantitative Analyst for Indian Equities (NSE).
-                
+
                 ### DATA PROVIDED TO YOU:
-                1. **User Investment Mandate**: "{user_initial_context}"
-                2. **Current Market Regime & India VIX**: {json.dumps(regime)}
-                3. **AI Self-Reflection Learnings**: {db_learnings}
-                4. **User's Existing Portfolio Holdings**: {json.dumps(current_portfolio)}
-                5. **Complete Comprehensive News Corpus (All Fetched Headlines)**: {json.dumps(news_headlines)}
-                
+1. **User Investment Mandate**: "{user_initial_context}"
+2. **Current Market Regime & India VIX**: {json.dumps(regime)}
+3. **AI Self-Reflection Learnings**: {db_learnings}
+4. **User's Existing Portfolio Holdings**: {json.dumps(current_portfolio)}
+5. **Complete Comprehensive News Corpus (All Fetched Headlines)**: {json.dumps(news_headlines)}
+
                 ### STEP 1 TASK & INSTRUCTIONS:
                 Using your financial analysis and the *entire* news corpus provided above:
-                - Identify **15 promising Indian NSE stock tickers** across diverse sectors (banking, IT, pharma, auto, consumer, infrastructure, mid-caps, and small-caps) that represent strong BUY opportunities.
-                - **STRICT DIVERSITY RULE**: Do NOT just output the same 15 standard large-caps every time. Actively scan the news headlines for fresh earnings surprises, regulatory tailwinds, volume breakouts, or sectoral momentum, and select unique tickers.
-                - Include ALL tickers currently in the **User's Existing Portfolio Holdings**.
-                - Output valid Yahoo Finance NSE symbols ending in `.NS`.
-                
+- Identify **15 promising Indian NSE stock tickers** across diverse sectors (banking, IT, pharma, auto, consumer, infrastructure, mid-caps, and small-caps) that represent strong BUY opportunities.
+- **STRICT DIVERSITY RULE**: Do NOT just output the same 15 standard large-caps every time. Actively scan the news headlines for fresh earnings surprises, regulatory tailwinds, volume breakouts, or sectoral momentum, and select unique tickers.
+- Include ALL tickers currently in the **User's Existing Portfolio Holdings**.
+- Output valid Yahoo Finance NSE symbols ending in `.NS` (e.g., `ASHOKLEY.NS`, `OLAELEC.NS`, `TCS.NS`, `RELIANCE.NS`).
+
                 ### REQUIRED OUTPUT FORMAT:
                 Return ONLY a valid JSON object enclosed in a ```json code block with the exact schema below:
                 ```json
@@ -519,11 +561,13 @@ with tab1:
                 }}
                 ```
                 """
-                # Increased temperature to 0.7 for higher creativity and diversity across runs
-                res1 = client.chat.completions.create(model="openrouter/free", messages=[{"role": "user", "content": step1_prompt}], temperature=0.7)
+                res1 = client.chat.completions.create(
+                    model="openrouter/free",
+                    messages=[{"role": "user", "content": step1_prompt}],
+                    temperature=0.7,
+                )
                 raw_res1 = (res1.choices[0].message.content or "").strip()
 
-                # Retry once with a lower temperature if the model returned an empty response
                 if not raw_res1:
                     retry_res1 = client.chat.completions.create(
                         model="openrouter/free",
@@ -538,12 +582,9 @@ with tab1:
                     )
 
                 data1 = None
-
-                # 1. Look for a ```json ... ``` fenced block
                 match1 = re.search(r"```json\s*(\{.*?\})\s*```", raw_res1, re.DOTALL | re.IGNORECASE)
                 candidate_json = match1.group(1) if match1 else None
 
-                # 2. Fallback: look for the first top-level {...} object in the response
                 if not candidate_json:
                     brace_match = re.search(r"(\{[\s\S]*\})", raw_res1)
                     if brace_match:
@@ -566,15 +607,14 @@ with tab1:
                         or ""
                     ).strip()
 
-                    full_step1_analysis = "\n\n".join(
-                        part for part in [json_reasoning, narrative_outside_json] if part
-                    ) or raw_res1
+                    full_step1_analysis = (
+                        "\n\n".join(part for part in [json_reasoning, narrative_outside_json] if part)
+                        or raw_res1
+                    )
 
                     raw_tickers = data1.get("tickers", [])
                     parsed_tickers = raw_tickers if isinstance(raw_tickers, list) else []
                 else:
-                    # Fallback if model returned prose/unstructured text instead of valid JSON:
-                    # keep the full text as analysis and extract any .NS symbols found
                     full_step1_analysis = raw_res1
                     parsed_tickers = list(
                         dict.fromkeys(re.findall(r"\b[A-Z0-9]{2,20}\.NS\b", raw_res1.upper()))
@@ -584,62 +624,73 @@ with tab1:
                             f"LLM failed to return a valid JSON block or NSE tickers in Step 1. Raw response:\n{raw_res1}"
                         )
 
-                st.session_state.step1_reasoning = full_step1_analysis
-                parsed_tickers = data1.get("tickers", [])
-                
                 if not parsed_tickers or not isinstance(parsed_tickers, list):
-                    raise ValueError("LLM returned an empty or invalid 'tickers' list in Step 1 JSON.")
-                
-                portfolio_tickers = [p["ticker"].strip().upper() for p in current_portfolio if p.get("ticker")]
-                extracted_tickers = list(dict.fromkeys([t.strip().upper() for t in parsed_tickers if isinstance(t, str) and t.strip()] + portfolio_tickers))
+                    raise ValueError("LLM returned an empty or invalid 'tickers' list in Step 1.")
+
+                st.session_state.step1_reasoning = full_step1_analysis
+
+                portfolio_tickers = [p["ticker"] for p in current_portfolio if p.get("ticker")]
+                normalized_list = [
+                    normalize_nse_ticker(t)
+                    for t in parsed_tickers
+                    if isinstance(t, str) and t.strip()
+                ]
+                extracted_tickers = list(dict.fromkeys(normalized_list + portfolio_tickers))
 
                 st.session_state.step1_tickers = extracted_tickers
                 step1_live_prices = {t: get_live_nse_price(t) for t in extracted_tickers}
                 st.session_state["step1_live_prices"] = step1_live_prices
-                st.markdown("#### 📈 Step 1 Live Price Check")
-                price_rows = [
-                    {"Ticker": t, "Live Price (₹)": p if p > 0 else "Unavailable"} 
-                    for t, p in step1_live_prices.items()
-                ]
-                st.dataframe(pd.DataFrame(price_rows), use_container_width=True)
-                progress_bar.progress(60)
-                status_text.markdown("📊 **Step 2/3:** Fetching live stock telemetry & applying self-reflection rules...")
 
-                market_payload = [get_cached_or_live_metrics(t) for t in extracted_tickers]
-                
+                progress_bar.progress(60)
+                status_text.markdown("📊 **Step 2/3:** Fetching live stock telemetry & filtering valid setups...")
+
+                raw_market_payload = [get_cached_or_live_metrics(t) for t in extracted_tickers]
+                valid_payload = [m for m in raw_market_payload if is_valid_telemetry(m)]
+                dropped_tickers = [
+                    (m or {}).get("ticker", "UNKNOWN")
+                    for m in raw_market_payload
+                    if not is_valid_telemetry(m)
+                ]
+
+                if not valid_payload:
+                    raise ValueError("No tickers passed live telemetry & trend validation in Step 2.")
+
                 payload_step2 = {
-                    "selected_tickers": extracted_tickers,
+                    "selected_tickers": [m.get("ticker") for m in valid_payload],
+                    "excluded_invalid_tickers": dropped_tickers,
                     "ai_learnings_memory": db_learnings,
                     "current_portfolio": current_portfolio,
-                    "telemetry": market_payload,
-                    "news_headlines": news_headlines
+                    "telemetry": valid_payload,
+                    "news_headlines": news_headlines,
                 }
                 st.session_state.debug_logs["step2_payload"] = payload_step2
 
                 step2_prompt = f"""
                 You are an Institutional Portfolio Manager & Quantitative Equity Strategist for the National Stock Exchange (NSE) of India.
-                
+
                 ### DATA PROVIDED TO YOU:
-                1. **User Investment Mandate**: "{user_initial_context}"
-                2. **AI Self-Reflection Learnings & Win/Loss Rules**: {db_learnings}
-                3. **User's Current Portfolio Holdings**: {json.dumps(current_portfolio)}
-                4. **Complete News Corpus**: {json.dumps(news_headlines)}
-                5. **Live Fundamental & Technical Telemetry**:
-                {json.dumps(market_payload, indent=2)}
-                
+1. **User Investment Mandate**: "{user_initial_context}"
+2. **AI Self-Reflection Learnings & Win/Loss Rules**: {db_learnings}
+3. **User's Current Portfolio Holdings**: {json.dumps(current_portfolio)}
+4. **Excluded Invalid / Zero-Price Tickers**: {json.dumps(dropped_tickers)}
+5. **Complete News Corpus**: {json.dumps(news_headlines)}
+6. **Verified Live Telemetry (Only valid prices & technicals)**:
+                {json.dumps(valid_payload, indent=2)}
+
                 ### STEP 2 TASK & DECISION RULES:
-                Using your institutional expertise, AI Learnings, news corpus, and live telemetry:
-                1. **Portfolio Review (SELL or HOLD)**: Evaluate all portfolio holdings against live prices and win/loss learnings, issuing explicit **SELL** or **HOLD** actions.
-                2. **New NSE Opportunities (BUY)**: Issue **at least 15 BUY recommendations** divided across Short-Term (5), Medium-Term (5), and Long-Term (5) horizons.
-                3. **Learnings & News Attribution**: Explicitly state how past audit learnings and specific news catalysts justified each stock selection.
-                4. **Self-Reflection Update**: Provide a brief summary of how historical win/loss data modified your approach in this run.
-                
+                Using your institutional expertise, AI Learnings, news corpus, and verified live telemetry:
+1. **No RSI-Only Bias**: Never recommend a trade on RSI alone. Cross-reference momentum/RSI with trend alignment, volume/volatility, support/resistance, news catalysts, and fundamentals.
+2. **Volatility-Aware Risk Management**: Anchor entry near current market price and scale stop-loss and target to volatility/ATR and structure rather than a blind flat percentage; flag when fundamental fields (`pe_ratio`, `roe_pct`, `debt_to_equity`) are `"N/A"` and lower conviction accordingly.
+3. **Portfolio Review (SELL, TRIM, or HOLD)**: Evaluate all portfolio holdings against live prices and win/loss learnings, issuing explicit **SELL**, **TRIM**, or **HOLD** actions.
+4. **New NSE Opportunities (BUY / WATCH)**: Issue **at least 15 opportunities** divided across Short-Term (5), Medium-Term (5), and Long-Term (5) horizons.
+5. **Self-Reflection Update**: Explain how historical win/loss data and telemetry gaps shaped your conclusions.
+
                 ### REQUIRED OUTPUT FORMAT:
                 First, write a clear, structured Markdown research report organized into:
-                  - **AI Self-Reflection & Win/Loss Audit Integration**
-                  - **Portfolio Actions (Sell / Hold)**
-                  - **New NSE Buy Recommendations (Short, Medium, Long Term with News Catalysts)**
-                
+- **AI Self-Reflection & Win/Loss Audit Integration**
+- **Portfolio Actions (Sell / Trim / Hold)**
+- **New NSE Opportunities (Short, Medium, Long Term with News Catalysts & Data Caveats)**
+
                 Second, at the very end of your response, you MUST include a strict fenced JSON block under ```json with the exact schema below:
                 ```json
                 {{
@@ -653,69 +704,102 @@ with tab1:
                       "target": 4200.0,
                       "stop_loss": 3650.0,
                       "news_catalyst": "Specific headline or macro factor",
-                      "reason": "Detailed fundamental + technical + learnings rationale.",
+                      "reason": "Multi-factor technical, fundamental, risk/reward, and learnings rationale.",
                       "change_notes": "None or update vs previous."
                     }}
                   ]
                 }}
                 ```
                 """
-                
+
                 progress_bar.progress(85)
                 status_text.markdown("🤖 **Step 3/3:** Generating recommendations & updating database ledger...")
-                
+
                 res2 = client.chat.completions.create(
-                    model="openrouter/free", 
+                    model="openrouter/free",
                     messages=[
-                        {"role": "user", "content": step1_prompt}, 
-                        {"role": "assistant", "content": raw_res1}, 
-                        {"role": "user", "content": step2_prompt}
-                    ], 
-                    temperature=0.3
+                        {"role": "user", "content": step1_prompt},
+                        {"role": "assistant", "content": raw_res1},
+                        {"role": "user", "content": step2_prompt},
+                    ],
+                    temperature=0.3,
                 )
                 final_report = res2.choices[0].message.content or ""
-                
-                match2 = re.search(r'```json\s*(\{.*?\})\s*```', final_report, re.DOTALL)
+
+                match2 = re.search(r"```json\s*(\{.*?\})\s*```", final_report, re.DOTALL)
                 if not match2:
-                    raise ValueError(f"LLM failed to return a valid JSON recommendations block in Step 2. Raw response:\n{final_report}")
-                
+                    raise ValueError(
+                        f"LLM failed to return a valid JSON recommendations block in Step 2. Raw response:\n{final_report}"
+                    )
+
                 parsed = json.loads(match2.group(1))
                 recs_list = parsed.get("recommendations", [])
                 if not recs_list or not isinstance(recs_list, list):
                     raise ValueError("LLM returned an empty 'recommendations' array in Step 2 JSON.")
-                
+
                 progress_bar.progress(100)
-                status_text.success(f"Scan complete! {len(recs_list)} recommendations synchronized with AI Learnings & Win/Loss analysis.")
+                status_text.success(
+                    f"Scan complete! {len(recs_list)} recommendations synchronized with AI Learnings & Win/Loss analysis."
+                )
 
                 conn = get_db_connection()
                 cursor = conn.cursor()
                 today_str = str(datetime.date.today())
-                
+
                 for r in recs_list:
                     action = str(r.get("action", "BUY")).upper().strip()
-                    ticker = str(r.get("ticker", "UNKNOWN")).upper().strip()
+                    ticker = normalize_nse_ticker(r.get("ticker", "UNKNOWN"))
                     horizon = str(r.get("horizon", "Medium-Term"))
                     entry = float(r.get("entry", 0) or 0)
                     target = float(r.get("target", 0) or 0)
                     stop_loss = float(r.get("stop_loss", 0) or 0)
                     catalyst = str(r.get("news_catalyst", "Macro trend") or "Macro trend")
-                    reason = f"[{action}] " + str(r.get("reason", "AI Pick") or "AI Pick") + f" | 📰 News: {catalyst}"
+                    reason = (
+                        f"[{action}] "
+                        + str(r.get("reason", "AI Pick") or "AI Pick")
+                        + f" | 📰 News: {catalyst}"
+                    )
                     change_notes = str(r.get("change_notes", "Initial or unchanged") or "Initial or unchanged")
                     cap = str(r.get("cap", "Large-Cap") or "Large-Cap")
-                    
-                    cursor.execute("SELECT id FROM recommendations WHERE ticker = ? AND status = 'Active'", (ticker,))
+
+                    cursor.execute(
+                        "SELECT id FROM recommendations WHERE ticker = ? AND status = 'Active'",
+                        (ticker,),
+                    )
                     existing = cursor.fetchone()
-                    
+
                     if existing:
-                        cursor.execute("UPDATE recommendations SET date = ?, horizon = ?, entry = ?, target = ?, stop_loss = ?, reason = ?, change_notes = ? WHERE id = ?", (today_str, horizon, entry, target, stop_loss, reason, change_notes, existing[0]))
+                        cursor.execute(
+                            "UPDATE recommendations SET date = ?, horizon = ?, entry = ?, target = ?, stop_loss = ?, reason = ?, change_notes = ? WHERE id = ?",
+                            (today_str, horizon, entry, target, stop_loss, reason, change_notes, existing[0]),
+                        )
                     else:
-                        cursor.execute("INSERT INTO recommendations (date, ticker, cap, horizon, entry, target, stop_loss, confidence_score, checklist_passed, reason, original_date, change_notes) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", (today_str, ticker, cap, horizon, entry, target, stop_loss, user_confidence, checklist_passed, reason, today_str, change_notes))
+                        cursor.execute(
+                            "INSERT INTO recommendations (date, ticker, cap, horizon, entry, target, stop_loss, confidence_score, checklist_passed, reason, original_date, change_notes) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                            (
+                                today_str,
+                                ticker,
+                                cap,
+                                horizon,
+                                entry,
+                                target,
+                                stop_loss,
+                                user_confidence,
+                                checklist_passed,
+                                reason,
+                                today_str,
+                                change_notes,
+                            ),
+                        )
                 conn.commit()
                 conn.close()
 
                 conn = get_db_connection()
                 cursor = conn.cursor()
-                cursor.execute("INSERT OR REPLACE INTO audit_reports (date_str, report_markdown) VALUES (?, ?)", (str(datetime.date.today()), final_report))
+                cursor.execute(
+                    "INSERT OR REPLACE INTO audit_reports (date_str, report_markdown) VALUES (?, ?)",
+                    (str(datetime.date.today()), final_report),
+                )
                 conn.commit()
                 conn.close()
 
@@ -736,26 +820,54 @@ with tab1:
         else:
             st.warning("No Step 1 analysis text was returned by the model.")
         st.write(f"**Tickers Requested by AI:** `{', '.join(st.session_state.step1_tickers)}`")
-        
+
+        if st.session_state.get("step1_live_prices"):
+            st.markdown("#### 📈 Step 1 Live Price Check")
+            price_rows = [
+                {
+                    "Ticker": t,
+                    "Live Price (₹)": p if p and float(p) > 0 else "Unavailable",
+                    "Status": "Valid" if p and float(p) > 0 else "Excluded / Unverified",
+                }
+                for t, p in st.session_state["step1_live_prices"].items()
+            ]
+            st.dataframe(pd.DataFrame(price_rows), use_container_width=True)
+
         if st.button("⚡ Step 2: Fetch Telemetry & Generate Final Recommendations", type="primary"):
             openrouter_key = st.secrets.get("OPENROUTER_KEY", get_db_config("openrouter_key", ""))
             with st.spinner("Step 2: Fetching live financials & generating institutional recommendation..."):
-                market_payload = [get_cached_or_live_metrics(t) for t in st.session_state.step1_tickers]
+                raw_payload = [get_cached_or_live_metrics(t) for t in st.session_state.step1_tickers]
+                valid_payload = [m for m in raw_payload if is_valid_telemetry(m)]
+                dropped_tickers = [
+                    (m or {}).get("ticker", "UNKNOWN")
+                    for m in raw_payload
+                    if not is_valid_telemetry(m)
+                ]
+                if dropped_tickers:
+                    st.warning(f"Excluded invalid/zero-price tickers: {', '.join(dropped_tickers)}")
+
                 client = OpenAI(base_url="https://openrouter.ai/api/v1", api_key=openrouter_key)
-                
+
                 step2_prompt = f"""
-                Step 2 Task: Using the live stock telemetry fetched for the AI's requested tickers, provide final trade recommendations (Entry, Target, Stop Loss, Verdict):
-                Telemetry: {json.dumps(market_payload, indent=2)}
+                Step 2 Task: Using ONLY the verified live stock telemetry below (never relying on RSI alone; cross-referencing trend, volume, risk/reward, and noting missing fundamental fields as N/A), provide final trade recommendations (Entry, Target, Stop Loss, Verdict):
+                Verified Telemetry: {json.dumps(valid_payload, indent=2)}
                 """
-                res2 = client.chat.completions.create(model="openrouter/free", messages=[{"role": "user", "content": step2_prompt}], temperature=0.3)
-                final_rep = res2.choices[0].message.content
+                res2 = client.chat.completions.create(
+                    model="openrouter/free",
+                    messages=[{"role": "user", "content": step2_prompt}],
+                    temperature=0.3,
+                )
+                final_rep = res2.choices[0].message.content or ""
                 st.markdown("### 📋 Final AI Trade Recommendations")
                 st.markdown(final_rep)
 
                 try:
                     conn = get_db_connection()
                     cursor = conn.cursor()
-                    cursor.execute("INSERT OR REPLACE INTO audit_reports (date_str, report_markdown) VALUES (?, ?)", (str(datetime.date.today()), final_rep))
+                    cursor.execute(
+                        "INSERT OR REPLACE INTO audit_reports (date_str, report_markdown) VALUES (?, ?)",
+                        (str(datetime.date.today()), final_rep),
+                    )
                     conn.commit()
                     conn.close()
                 except Exception:
