@@ -428,12 +428,6 @@ TICKER_ALIASES = {
     "ZOMATO.NS": "ETERNAL.NS",
 }
 
-FREE_MODEL_CHAIN = [
-    "nvidia/nemotron-3-ultra-550b-a55b:free",
-    "openrouter/free",
-]
-
-
 def normalize_nse_ticker(ticker: str) -> str:
     sym = str(ticker or "").strip().upper()
     return TICKER_ALIASES.get(sym, sym)
@@ -448,26 +442,25 @@ def is_valid_telemetry(item: dict) -> bool:
     return price > 0 and has_trend
 
 
+FREE_MODEL_CHAIN = [
+    "nvidia/nemotron-3-ultra-550b-a55b:free",
+    "openrouter/free",
+]
+
 def call_openrouter_resilient(
     client: OpenAI,
     messages: list,
     temperature: float = 0.5,
-    max_tokens: int = 4096,
 ) -> tuple[str, str]:
-    """Tries valid free chat models on OpenRouter and returns (content_text, model_used)."""
+    """Tries valid free chat models on OpenRouter without max_tokens truncation."""
     last_err = "Empty response from all candidate models"
     for model_id in FREE_MODEL_CHAIN:
         try:
-            kwargs = {
-                "model": model_id,
-                "messages": messages,
-                "temperature": temperature,
-                "max_tokens": max_tokens,
-            }
-            if "nemotron-3-ultra" in model_id:
-                kwargs["extra_body"] = {"reasoning": {"effort": "low"}}
-
-            resp = client.chat.completions.create(**kwargs)
+            resp = client.chat.completions.create(
+                model=model_id,
+                messages=messages,
+                temperature=temperature,
+            )
             if not resp or not getattr(resp, "choices", None):
                 last_err = f"{model_id}: no choices returned"
                 continue
@@ -613,7 +606,6 @@ with tab1:
                     client=client,
                     messages=[{"role": "user", "content": step1_prompt}],
                     temperature=0.6,
-                    max_tokens=3000,
                 )
                 st.session_state.debug_logs["step1_model"] = step1_model_used
 
@@ -759,7 +751,6 @@ with tab1:
                         {"role": "user", "content": step2_prompt},
                     ],
                     temperature=0.3,
-                    max_tokens=4096,
                 )
                 st.session_state.debug_logs["step2_model"] = step2_model_used
 
