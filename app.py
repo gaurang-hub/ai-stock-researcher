@@ -507,7 +507,7 @@ with tab1:
                 Return ONLY a valid JSON object enclosed in a ```json code block with the exact schema below:
                 ```json
                 {{
-                  "reasoning": "Detailed thesis explaining how recent news headlines drove these specific stock selections.",
+                  "reasoning": "Comprehensive multi-paragraph analysis covering: (1) Macro & India VIX regime impact, (2) Key news catalysts from the corpus, (3) Sector rotation thesis, and (4) Portfolio holding review rationale.",
                   "tickers": ["TICKER1.NS", "TICKER2.NS"]
                 }}
                 ```
@@ -521,7 +521,20 @@ with tab1:
                     raise ValueError(f"LLM failed to return a valid JSON block in Step 1. Raw response:\n{raw_res1}")
                 
                 data1 = json.loads(match1.group(1))
-                st.session_state.step1_reasoning = data1.get("reasoning", "")
+                # Capture reasoning from JSON or fallback keys, plus any narrative text outside the JSON block
+                narrative_outside_json = re.sub(r'```json\s*\{.*?\}\s*```', '', raw_res1, flags=re.DOTALL).strip()
+                json_reasoning = (
+                    data1.get("reasoning")
+                    or data1.get("analysis")
+                    or data1.get("thesis")
+                    or ""
+                ).strip()
+
+                full_step1_analysis = "\n\n".join(
+                    part for part in [json_reasoning, narrative_outside_json] if part
+                ) or raw_res1.strip()
+
+                st.session_state.step1_reasoning = full_step1_analysis
                 parsed_tickers = data1.get("tickers", [])
                 
                 if not parsed_tickers or not isinstance(parsed_tickers, list):
@@ -666,7 +679,12 @@ with tab1:
     if st.session_state.step1_tickers:
         st.markdown("---")
         st.subheader("🤖 Step 1 Result: AI Market Analysis & Requested Tickers")
-        st.info(f"**AI Reasoning:** {st.session_state.step1_reasoning}")
+        st.markdown("#### 🧠 Step 1 Full Macro & Sectoral Analysis")
+        if st.session_state.get("step1_reasoning"):
+            with st.expander("View Complete Step 1 AI Analysis", expanded=True):
+                st.markdown(st.session_state.step1_reasoning)
+        else:
+            st.warning("No Step 1 analysis text was returned by the model.")
         st.write(f"**Tickers Requested by AI:** `{', '.join(st.session_state.step1_tickers)}`")
         
         if st.button("⚡ Step 2: Fetch Telemetry & Generate Final Recommendations", type="primary"):
