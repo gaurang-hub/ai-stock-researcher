@@ -428,6 +428,13 @@ TICKER_ALIASES = {
     "ZOMATO.NS": "ETERNAL.NS",
 }
 
+FREE_MODEL_CHAIN = [
+    "openrouter/free",
+    "nvidia/nemotron-3-ultra:free",
+    "google/gemma-4-26b-a4b-it:free",
+    "nvidia/nemotron-3-super:free",
+]
+
 
 def normalize_nse_ticker(ticker: str) -> str:
     sym = str(ticker or "").strip().upper()
@@ -441,6 +448,47 @@ def is_valid_telemetry(item: dict) -> bool:
     technicals = item.get("technicals") or {}
     has_trend = bool(technicals.get("trend_alignment") or technicals.get("ema_20"))
     return price > 0 and has_trend
+
+
+def call_openrouter_resilient(
+    client: OpenAI,
+    messages: list,
+    temperature: float = 0.5,
+    max_tokens: int = 4096,
+) -> tuple[str, str]:
+    """Tries multiple OpenRouter free models and bounds reasoning effort so message.content isn't left blank."""
+    last_err = "Empty response from all candidate models"
+    for model_id in FREE_MODEL_CHAIN:
+        try:
+            resp = client.chat.completions.create(
+                model=model_id,
+                messages=messages,
+                temperature=temperature,
+                max_tokens=max_tokens,
+                extra_body={
+                    "reasoning": {"effort": "low"},
+                },
+            )
+            if not resp or not getattr(resp, "choices", None):
+                last_err = f"{model_id}: no choices returned"
+                continue
+
+            choice = resp.choices[0]
+            msg = getattr(choice, "message", None)
+            text = (getattr(msg, "content", None) or "").strip()
+
+            if text:
+                used_model = getattr(resp, "model", model_id) or model_id
+                return text, used_model
+
+            finish_reason = getattr(choice, "finish_reason", "unknown")
+            last_err = f"{model_id}: empty content (finish_reason={finish_reason})"
+        except Exception as e:
+            last_err = f"{model_id}: {e}"
+            time.sleep(0.8)
+            continue
+
+    raise ValueError(f"All OpenRouter free models returned empty/failed responses. Last error: {last_err}")
 
 
 with tab1:
@@ -487,6 +535,7 @@ with tab1:
                 progress_bar.progress(15)
 
                 news_headlines, _ = fetch_hybrid_news()
+                prompt_headlines = news_headlines[:60] if isinstance(news_headlines, list) else news_headlines
                 regime = detect_market_regime()
 
                 db_learnings = get_db_learnings()
@@ -530,7 +579,7 @@ with tab1:
                     "market_regime": regime,
                     "ai_learnings_memory": db_learnings,
                     "current_portfolio": current_portfolio,
-                    "news_headlines": news_headlines,
+                    "news_headlines": prompt_headlines,
                     "previous_active_recommendations": recent_recs_df.to_dict(orient="records"),
                 }
                 st.session_state.debug_logs["step1_payload"] = payload_step1
@@ -543,10 +592,10 @@ with tab1:
 2. **Current Market Regime & India VIX**: {json.dumps(regime)}
 3. **AI Self-Reflection Learnings**: {db_learnings}
 4. **User's Existing Portfolio Holdings**: {json.dumps(current_portfolio)}
-5. **Complete Comprehensive News Corpus (All Fetched Headlines)**: {json.dumps(news_headlines)}
+5. **News Headlines Corpus**: {json.dumps(prompt_headlines)}
 
                 ### STEP 1 TASK & INSTRUCTIONS:
-                Using your financial analysis and the *entire* news corpus provided above:
+                Using your financial analysis and the news corpus provided above:
 - Identify **15 promising Indian NSE stock tickers** across diverse sectors (banking, IT, pharma, auto, consumer, infrastructure, mid-caps, and small-caps) that represent strong BUY opportunities.
 - **STRICT DIVERSITY RULE**: Do NOT just output the same 15 standard large-caps every time. Actively scan the news headlines for fresh earnings surprises, regulatory tailwinds, volume breakouts, or sectoral momentum, and select unique tickers.
 - Include ALL tickers currently in the **User's Existing Portfolio Holdings**.
@@ -561,25 +610,13 @@ with tab1:
                 }}
                 ```
                 """
-                res1 = client.chat.completions.create(
-                    model="openrouter/free",
+                raw_res1, step1_model_used = call_openrouter_resilient(
+                    client=client,
                     messages=[{"role": "user", "content": step1_prompt}],
-                    temperature=0.7,
+                    temperature=0.6,
+                    max_tokens=3000,
                 )
-                raw_res1 = (res1.choices[0].message.content or "").strip()
-
-                if not raw_res1:
-                    retry_res1 = client.chat.completions.create(
-                        model="openrouter/free",
-                        messages=[{"role": "user", "content": step1_prompt}],
-                        temperature=0.3,
-                    )
-                    raw_res1 = (retry_res1.choices[0].message.content or "").strip()
-
-                if not raw_res1:
-                    raise ValueError(
-                        "LLM returned an empty response in Step 1 after retry. Try re-running or switching models."
-                    )
+                st.session_state.debug_logs["step1_model"] = step1_model_used
 
                 data1 = None
                 match1 = re.search(r"```json\s*(\{.*?\})\s*```", raw_res1, re.DOTALL | re.IGNORECASE)
@@ -661,7 +698,7 @@ with tab1:
                     "ai_learnings_memory": db_learnings,
                     "current_portfolio": current_portfolio,
                     "telemetry": valid_payload,
-                    "news_headlines": news_headlines,
+                    "news_headlines": prompt_headlines,
                 }
                 st.session_state.debug_logs["step2_payload"] = payload_step2
 
@@ -673,7 +710,7 @@ with tab1:
 2. **AI Self-Reflection Learnings & Win/Loss Rules**: {db_learnings}
 3. **User's Current Portfolio Holdings**: {json.dumps(current_portfolio)}
 4. **Excluded Invalid / Zero-Price Tickers**: {json.dumps(dropped_tickers)}
-5. **Complete News Corpus**: {json.dumps(news_headlines)}
+5. **News Headlines Corpus**: {json.dumps(prompt_headlines)}
 6. **Verified Live Telemetry (Only valid prices & technicals)**:
                 {json.dumps(valid_payload, indent=2)}
 
@@ -715,16 +752,17 @@ with tab1:
                 progress_bar.progress(85)
                 status_text.markdown("🤖 **Step 3/3:** Generating recommendations & updating database ledger...")
 
-                res2 = client.chat.completions.create(
-                    model="openrouter/free",
+                final_report, step2_model_used = call_openrouter_resilient(
+                    client=client,
                     messages=[
                         {"role": "user", "content": step1_prompt},
                         {"role": "assistant", "content": raw_res1},
                         {"role": "user", "content": step2_prompt},
                     ],
                     temperature=0.3,
+                    max_tokens=4096,
                 )
-                final_report = res2.choices[0].message.content or ""
+                st.session_state.debug_logs["step2_model"] = step2_model_used
 
                 match2 = re.search(r"```json\s*(\{.*?\})\s*```", final_report, re.DOTALL)
                 if not match2:
@@ -852,12 +890,12 @@ with tab1:
                 Step 2 Task: Using ONLY the verified live stock telemetry below (never relying on RSI alone; cross-referencing trend, volume, risk/reward, and noting missing fundamental fields as N/A), provide final trade recommendations (Entry, Target, Stop Loss, Verdict):
                 Verified Telemetry: {json.dumps(valid_payload, indent=2)}
                 """
-                res2 = client.chat.completions.create(
-                    model="openrouter/free",
+                final_rep, _ = call_openrouter_resilient(
+                    client=client,
                     messages=[{"role": "user", "content": step2_prompt}],
                     temperature=0.3,
+                    max_tokens=4096,
                 )
-                final_rep = res2.choices[0].message.content or ""
                 st.markdown("### 📋 Final AI Trade Recommendations")
                 st.markdown(final_rep)
 
