@@ -880,10 +880,12 @@ with tab3:
     except Exception as e:
         logging.error(f"Error loading saved portfolio from DB: {e}")
 
+    if "portfolio_holdings_textarea" not in st.session_state:
+        st.session_state["portfolio_holdings_textarea"] = default_holdings_text
+
     with st.form("portfolio_analyzer_form"):
         user_holdings_input = st.text_area(
             "Enter Holdings (Ticker, Quantity, Buy Price per line, e.g., TCS.NS, 10, 3500):",
-            value=default_holdings_text,
             key="portfolio_holdings_textarea"
         )
         analyze_portfolio_btn = st.form_submit_button("Run Portfolio Health Check")
@@ -917,16 +919,16 @@ with tab3:
                         )
                     conn.commit()
                     conn.close()
-
-                    formatted_saved = "\n".join(
-                        f"{sym}, {qty}, {price}" for sym, (qty, price) in parsed_holdings.items()
+                    st.session_state["last_portfolio_saved_msg"] = (
+                        f"Saved {len(parsed_holdings)} holdings to SQLite Cloud database!"
                     )
-                    st.session_state["portfolio_holdings_textarea"] = formatted_saved
-                    st.success(f"Saved {len(parsed_holdings)} holdings to SQLite Cloud database!")
                     st.rerun()
             except Exception as e:
                 logging.error(f"Portfolio update failed: {e}")
                 st.error(f"Failed to update portfolio: {e}")
+
+    if st.session_state.get("last_portfolio_saved_msg"):
+        st.success(st.session_state.pop("last_portfolio_saved_msg"))
 
     st.markdown("---")
     st.subheader("Active System Recommendations Ledger (Inline Editable Table)")
