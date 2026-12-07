@@ -429,10 +429,8 @@ TICKER_ALIASES = {
 }
 
 FREE_MODEL_CHAIN = [
+    "nvidia/nemotron-3-ultra-550b-a55b:free",
     "openrouter/free",
-    "nvidia/nemotron-3-ultra:free",
-    "google/gemma-4-26b-a4b-it:free",
-    "nvidia/nemotron-3-super:free",
 ]
 
 
@@ -456,19 +454,20 @@ def call_openrouter_resilient(
     temperature: float = 0.5,
     max_tokens: int = 4096,
 ) -> tuple[str, str]:
-    """Tries multiple OpenRouter free models and bounds reasoning effort so message.content isn't left blank."""
+    """Tries valid free chat models on OpenRouter and returns (content_text, model_used)."""
     last_err = "Empty response from all candidate models"
     for model_id in FREE_MODEL_CHAIN:
         try:
-            resp = client.chat.completions.create(
-                model=model_id,
-                messages=messages,
-                temperature=temperature,
-                max_tokens=max_tokens,
-                extra_body={
-                    "reasoning": {"effort": "low"},
-                },
-            )
+            kwargs = {
+                "model": model_id,
+                "messages": messages,
+                "temperature": temperature,
+                "max_tokens": max_tokens,
+            }
+            if "nemotron-3-ultra" in model_id:
+                kwargs["extra_body"] = {"reasoning": {"effort": "low"}}
+
+            resp = client.chat.completions.create(**kwargs)
             if not resp or not getattr(resp, "choices", None):
                 last_err = f"{model_id}: no choices returned"
                 continue
