@@ -606,8 +606,8 @@ with tab1:
                 status_text.markdown("📰 **Step 1/3:** Fetching news feeds & analyzing past AI self-reflection learnings...")
                 progress_bar.progress(15)
 
-                news_headlines, _ = fetch_hybrid_news()
-                prompt_headlines = news_headlines if isinstance(news_headlines, list) else news_headlines
+                all_headlines, _ = fetch_hybrid_news()
+                all_headlines = all_headlines if isinstance(all_headlines, list) else []
                 regime = detect_market_regime()
 
                 db_learnings = get_db_learnings()
