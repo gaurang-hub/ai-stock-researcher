@@ -20,7 +20,7 @@ import sqlitecloud
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 
 # --- APP VERSION CONFIG ---
-APP_VERSION = "v34.3.3-openrouter-free-retry"
+APP_VERSION = "v34.4.1-full-news-llm-compaction-fix"
 LAST_UPDATED = datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
 
 st.set_page_config(page_title="AI Stock Researcher & Quantitative Lab", layout="wide")
@@ -671,7 +671,7 @@ with tab1:
 2. **Current Market Regime & India VIX**: {json.dumps(regime)}
 3. **AI Self-Reflection Learnings**: {db_learnings[:4000]}
 4. **User's Existing Portfolio Holdings**: {json.dumps(current_portfolio)}
-5. **News Headlines Corpus**: {json.dumps(prompt_headlines)}
+5. **News Headlines Corpus**: {json.dumps(compacted_headlines)}
 
                 ### STEP 1 TASK & INSTRUCTIONS:
                 Using your financial analysis and the news corpus provided above:
@@ -788,7 +788,7 @@ with tab1:
 2. **AI Self-Reflection Learnings & Win/Loss Rules**: {db_learnings[:4000]}
 3. **User's Current Portfolio Holdings**: {json.dumps(current_portfolio)}
 4. **Excluded Invalid / Zero-Price Tickers**: {json.dumps(dropped_tickers)}
-5. **News Headlines Corpus**: {json.dumps(prompt_headlines)}
+5. **News Headlines Corpus**: {json.dumps(compacted_headlines)}
 6. **Verified Live Telemetry (Only valid prices & technicals)**:
                 {json.dumps(valid_payload, indent=2)}
 
