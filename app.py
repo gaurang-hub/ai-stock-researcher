@@ -20,7 +20,7 @@ import sqlitecloud
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 
 # --- APP VERSION CONFIG ---
-APP_VERSION = "v34.3.1-consensus-tally-winloss"
+APP_VERSION = "v34.3.2-openrouter-free-telemetry-fix"
 LAST_UPDATED = datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
 
 st.set_page_config(page_title="AI Stock Researcher & Quantitative Lab", layout="wide")
@@ -227,6 +227,16 @@ def set_db_learnings(text):
 # SECTION 5: 31 EXPANDED NEWS FEEDS & TELEMETRY
 # ==============================================================================
 
+TICKER_ALIASES = {
+    "AYL.NS": "ASHOKLEY.NS",
+    "OLAE.NS": "OLAELEC.NS",
+    "ZOMATO.NS": "ETERNAL.NS",
+}
+
+def normalize_nse_ticker(ticker: str) -> str:
+    sym = str(ticker or "").strip().upper()
+    return TICKER_ALIASES.get(sym, sym)
+
 EXPANDED_RSS_FEEDS = [
     {"name": "Economic Times - Markets", "url": "https://economictimes.indiatimes.com/markets/rssfeeds/1977021504.cms"},
     {"name": "Economic Times - Stocks", "url": "https://economictimes.indiatimes.com/markets/stocks/news/rssfeeds/2146842.cms"},
@@ -300,65 +310,9 @@ def fetch_hybrid_news():
         pass
     return final_headlines, debug_logs
 
-def get_cached_or_live_metrics(ticker_symbol):
-    ticker_symbol = ticker_symbol.upper().strip()
-    try:
-        conn = get_db_connection()
-        cursor = conn.cursor()
-        cursor.execute("SELECT payload_json, timestamp FROM market_cache WHERE ticker = ?", (ticker_symbol,))
-        row = cursor.fetchone()
-        conn.close()
-        if row and row[1]:
-            cached_time = datetime.datetime.strptime(str(row[1]), "%Y-%m-%d %H:%M:%S")
-            if (datetime.datetime.now() - cached_time).total_seconds() / 3600.0 < 6.0:
-                return json.loads(row[0])
-    except Exception:
-        pass
-            
-    try:
-        stock = yf.Ticker(ticker_symbol)
-        info = stock.info
-        current_price = info.get('currentPrice', info.get('regularMarketPrice', 0))
-        if not current_price:
-            hist_test = stock.history(period="1d")
-            if not hist_test.empty: current_price = hist_test['Close'].iloc[-1]
-            
-        fundamentals = {
-            "current_price": current_price,
-            "pe_ratio": info.get('trailingPE', 'N/A'),
-            "roe": info.get('returnOnEquity', 'N/A'),
-            "debt_to_equity": info.get('debtToEquity', 'N/A'),
-            "market_cap": info.get('marketCap', 'N/A'),
-            "sector": info.get('sector', 'Unknown'),
-            "long_name": info.get('longName', ticker_symbol)
-        }
-        technicals = {}
-        hist_3m = stock.history(period="3mo")
-        if not hist_3m.empty and len(hist_3m) > 15:
-            rsi_series = compute_rsi(hist_3m['Close'])
-            technicals = {"rsi_14": round(float(rsi_series.iloc[-1]), 2) if not np.isnan(rsi_series.iloc[-1]) else 50}
-            
-        score, breakdown = compute_detailed_fundamental_score(fundamentals, technicals)
-        payload = {
-            "ticker": ticker_symbol,
-            "fundamentals": fundamentals,
-            "technicals": technicals,
-            "fundamental_score": score,
-            "fundamental_breakdown": breakdown
-        }
-        now_str = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        conn = get_db_connection()
-        cursor = conn.cursor()
-        cursor.execute("INSERT OR REPLACE INTO market_cache (ticker, timestamp, payload_json) VALUES (?, ?, ?)", (ticker_symbol, now_str, json.dumps(payload)))
-        conn.commit()
-        conn.close()
-        return payload
-    except Exception as e:
-        return {"ticker": ticker_symbol, "fundamentals": {"current_price": 0, "sector": "Unknown", "long_name": ticker_symbol}, "technicals": {}, "fundamental_score": 50, "fundamental_breakdown": {"Profitability": 70, "Growth": 70, "Financial health": 70, "Valuation": 70, "Management quality": 70}}
-
 def get_live_nse_price(ticker: str) -> float:
     """Fetch latest NSE stock price reliably using yfinance with history fallback."""
-    sym = ticker.strip().upper()
+    sym = normalize_nse_ticker(ticker)
     try:
         stock = yf.Ticker(sym)
         price = 0.0
@@ -382,6 +336,120 @@ def get_live_nse_price(ticker: str) -> float:
     except Exception as e:
         logging.error(f"Live price fetch failed for {sym}: {e}")
         return 0.0
+
+def get_cached_or_live_metrics(ticker_symbol):
+    ticker_symbol = normalize_nse_ticker(ticker_symbol)
+    try:
+        conn = get_db_connection()
+        cursor = conn.cursor()
+        cursor.execute("SELECT payload_json, timestamp FROM market_cache WHERE ticker = ?", (ticker_symbol,))
+        row = cursor.fetchone()
+        conn.close()
+        if row and row[1]:
+            cached_time = datetime.datetime.strptime(str(row[1]), "%Y-%m-%d %H:%M:%S")
+            if (datetime.datetime.now() - cached_time).total_seconds() / 3600.0 < 6.0:
+                cached_payload = json.loads(row[0])
+                cached_price = float((cached_payload.get("fundamentals") or {}).get("current_price") or 0)
+                if cached_price > 0:
+                    return cached_payload
+    except Exception:
+        pass
+
+    try:
+        stock = yf.Ticker(ticker_symbol)
+        info = {}
+        try:
+            info = stock.info or {}
+        except Exception:
+            info = {}
+
+        current_price = info.get("currentPrice") or info.get("regularMarketPrice") or 0
+
+        hist_6m = stock.history(period="6mo")
+        if (not current_price or float(current_price) <= 0) and hist_6m is not None and not hist_6m.empty and "Close" in hist_6m:
+            closes = hist_6m["Close"].dropna()
+            if not closes.empty:
+                current_price = float(closes.iloc[-1])
+
+        if not current_price or float(current_price) <= 0:
+            current_price = get_live_nse_price(ticker_symbol)
+
+        fundamentals = {
+            "current_price": round(float(current_price or 0), 2),
+            "pe_ratio": info.get("trailingPE", "N/A"),
+            "roe": info.get("returnOnEquity", "N/A"),
+            "debt_to_equity": info.get("debtToEquity", "N/A"),
+            "market_cap": info.get("marketCap", "N/A"),
+            "sector": info.get("sector", "Unknown"),
+            "long_name": info.get("longName", ticker_symbol),
+        }
+
+        technicals = {}
+        if hist_6m is not None and not hist_6m.empty and "Close" in hist_6m:
+            close = hist_6m["Close"].dropna()
+            if len(close) > 15:
+                rsi_series = compute_rsi(close)
+                rsi_clean = rsi_series.dropna()
+                if not rsi_clean.empty:
+                    technicals["rsi_14"] = round(float(rsi_clean.iloc[-1]), 2)
+            if len(close) >= 20:
+                ema_20 = float(close.ewm(span=20, adjust=False).mean().iloc[-1])
+                ema_50 = float(close.ewm(span=50, adjust=False).mean().iloc[-1]) if len(close) >= 50 else ema_20
+                ema_200 = float(close.ewm(span=200, adjust=False).mean().iloc[-1]) if len(close) >= 200 else ema_50
+                curr_p = float(close.iloc[-1])
+                if curr_p > ema_50 > ema_200:
+                    trend = "Bullish"
+                elif curr_p < ema_50 < ema_200:
+                    trend = "Bearish"
+                else:
+                    trend = "Neutral"
+                technicals.update({
+                    "ema_20": round(ema_20, 2),
+                    "ema_50": round(ema_50, 2),
+                    "ema_200": round(ema_200, 2),
+                    "trend_alignment": trend,
+                })
+
+        score, breakdown = compute_detailed_fundamental_score(fundamentals, technicals)
+        payload = {
+            "ticker": ticker_symbol,
+            "fundamentals": fundamentals,
+            "technicals": technicals,
+            "fundamental_score": score,
+            "fundamental_breakdown": breakdown,
+        }
+
+        if float(fundamentals["current_price"]) > 0:
+            now_str = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            conn = get_db_connection()
+            cursor = conn.cursor()
+            cursor.execute(
+                "INSERT OR REPLACE INTO market_cache (ticker, timestamp, payload_json) VALUES (?, ?, ?)",
+                (ticker_symbol, now_str, json.dumps(payload)),
+            )
+            conn.commit()
+            conn.close()
+        return payload
+    except Exception as e:
+        logging.error(f"Error fetching metrics for {ticker_symbol}: {e}")
+        fallback_price = get_live_nse_price(ticker_symbol)
+        return {
+            "ticker": ticker_symbol,
+            "fundamentals": {
+                "current_price": fallback_price,
+                "sector": "Unknown",
+                "long_name": ticker_symbol,
+            },
+            "technicals": {},
+            "fundamental_score": 50,
+            "fundamental_breakdown": {
+                "Profitability": 70,
+                "Growth": 70,
+                "Financial health": 70,
+                "Valuation": 70,
+                "Management quality": 70,
+            },
+        }
 
 # ==============================================================================
 # SECTION 6: SESSION STATE & UI TABS LAYOUT
@@ -422,65 +490,34 @@ tab1, tab2, tab3, tab4, tab5, tab6, tab7, tab8, tab9, tab10 = st.tabs([
 ])
 
 # --- TAB 1: DUAL-WORKFLOW RESEARCH ENGINE (BUTTON 1 & BUTTON 2) ---
-TICKER_ALIASES = {
-    "AYL.NS": "ASHOKLEY.NS",
-    "OLAE.NS": "OLAELEC.NS",
-    "ZOMATO.NS": "ETERNAL.NS",
-}
-
-def normalize_nse_ticker(ticker: str) -> str:
-    sym = str(ticker or "").strip().upper()
-    return TICKER_ALIASES.get(sym, sym)
-
-
 def is_valid_telemetry(item: dict) -> bool:
     if not isinstance(item, dict):
         return False
     price = float((item.get("fundamentals") or {}).get("current_price") or 0)
-    technicals = item.get("technicals") or {}
-    has_trend = bool(technicals.get("trend_alignment") or technicals.get("ema_20"))
-    return price > 0 and has_trend
+    return price > 0
 
 
-FREE_MODEL_CHAIN = [
-    "nvidia/nemotron-3-ultra-550b-a55b:free",
-    "openrouter/free",
-]
-
-def call_openrouter_resilient(
+def call_openrouter_free(
     client: OpenAI,
     messages: list,
     temperature: float = 0.5,
 ) -> tuple[str, str]:
-    """Tries valid free chat models on OpenRouter without max_tokens truncation."""
-    last_err = "Empty response from all candidate models"
-    for model_id in FREE_MODEL_CHAIN:
-        try:
-            resp = client.chat.completions.create(
-                model=model_id,
-                messages=messages,
-                temperature=temperature,
-            )
-            if not resp or not getattr(resp, "choices", None):
-                last_err = f"{model_id}: no choices returned"
-                continue
+    """Direct call to OpenRouter's free router model."""
+    resp = client.chat.completions.create(
+        model="openrouter/free",
+        messages=messages,
+        temperature=temperature,
+    )
+    if not resp or not getattr(resp, "choices", None):
+        raise ValueError("openrouter/free returned no choices.")
 
-            choice = resp.choices[0]
-            msg = getattr(choice, "message", None)
-            text = (getattr(msg, "content", None) or "").strip()
+    msg = getattr(resp.choices[0], "message", None)
+    text = (getattr(msg, "content", None) or "").strip()
+    if not text:
+        raise ValueError("openrouter/free returned an empty response.")
 
-            if text:
-                used_model = getattr(resp, "model", model_id) or model_id
-                return text, used_model
-
-            finish_reason = getattr(choice, "finish_reason", "unknown")
-            last_err = f"{model_id}: empty content (finish_reason={finish_reason})"
-        except Exception as e:
-            last_err = f"{model_id}: {e}"
-            time.sleep(0.8)
-            continue
-
-    raise ValueError(f"All OpenRouter free models returned empty/failed responses. Last error: {last_err}")
+    used_model = getattr(resp, "model", "openrouter/free") or "openrouter/free"
+    return text, used_model
 
 
 with tab1:
@@ -602,7 +639,7 @@ with tab1:
                 }}
                 ```
                 """
-                raw_res1, step1_model_used = call_openrouter_resilient(
+                raw_res1, step1_model_used = call_openrouter_free(
                     client=client,
                     messages=[{"role": "user", "content": step1_prompt}],
                     temperature=0.6,
@@ -743,7 +780,7 @@ with tab1:
                 progress_bar.progress(85)
                 status_text.markdown("🤖 **Step 3/3:** Generating recommendations & updating database ledger...")
 
-                final_report, step2_model_used = call_openrouter_resilient(
+                final_report, step2_model_used = call_openrouter_free(
                     client=client,
                     messages=[
                         {"role": "user", "content": step1_prompt},
@@ -874,32 +911,34 @@ with tab1:
                 if dropped_tickers:
                     st.warning(f"Excluded invalid/zero-price tickers: {', '.join(dropped_tickers)}")
 
-                client = OpenAI(base_url="https://openrouter.ai/api/v1", api_key=openrouter_key)
+                if not valid_payload:
+                    st.error("No tickers passed live telemetry validation in Step 2.")
+                else:
+                    client = OpenAI(base_url="https://openrouter.ai/api/v1", api_key=openrouter_key)
 
-                step2_prompt = f"""
-                Step 2 Task: Using ONLY the verified live stock telemetry below (never relying on RSI alone; cross-referencing trend, volume, risk/reward, and noting missing fundamental fields as N/A), provide final trade recommendations (Entry, Target, Stop Loss, Verdict):
-                Verified Telemetry: {json.dumps(valid_payload, indent=2)}
-                """
-                final_rep, _ = call_openrouter_resilient(
-                    client=client,
-                    messages=[{"role": "user", "content": step2_prompt}],
-                    temperature=0.3,
-                    max_tokens=4096,
-                )
-                st.markdown("### 📋 Final AI Trade Recommendations")
-                st.markdown(final_rep)
-
-                try:
-                    conn = get_db_connection()
-                    cursor = conn.cursor()
-                    cursor.execute(
-                        "INSERT OR REPLACE INTO audit_reports (date_str, report_markdown) VALUES (?, ?)",
-                        (str(datetime.date.today()), final_rep),
+                    step2_prompt = f"""
+                    Step 2 Task: Using ONLY the verified live stock telemetry below (never relying on RSI alone; cross-referencing trend, volume, risk/reward, and noting missing fundamental fields as N/A), provide final trade recommendations (Entry, Target, Stop Loss, Verdict):
+                    Verified Telemetry: {json.dumps(valid_payload, indent=2)}
+                    """
+                    final_rep, _ = call_openrouter_free(
+                        client=client,
+                        messages=[{"role": "user", "content": step2_prompt}],
+                        temperature=0.3,
                     )
-                    conn.commit()
-                    conn.close()
-                except Exception:
-                    pass
+                    st.markdown("### 📋 Final AI Trade Recommendations")
+                    st.markdown(final_rep)
+
+                    try:
+                        conn = get_db_connection()
+                        cursor = conn.cursor()
+                        cursor.execute(
+                            "INSERT OR REPLACE INTO audit_reports (date_str, report_markdown) VALUES (?, ?)",
+                            (str(datetime.date.today()), final_rep),
+                        )
+                        conn.commit()
+                        conn.close()
+                    except Exception:
+                        pass
 
     # BUTTON 2: 10-STRATEGY CONSENSUS ENGINE (DYNAMIC UNIVERSE & TALLY TABLE)
     if run_consensus:
@@ -923,7 +962,7 @@ with tab1:
                 dynamic_universe = list(dict.fromkeys(priority_tickers + [
                     "RELIANCE.NS", "TCS.NS", "HDFCBANK.NS", "INFY.NS", "ICICIBANK.NS", 
                     "ITC.NS", "SBIN.NS", "BHARTIARTL.NS", "LTIM.NS", "TRENT.NS", 
-                    "KPITTECH.NS", "ZOMATO.NS", "MARUTI.NS", "SUNPHARMA.NS", "TITAN.NS"
+                    "KPITTECH.NS", "ETERNAL.NS", "MARUTI.NS", "SUNPHARMA.NS", "TITAN.NS"
                 ]))
                 
                 # Fetch live telemetry for the dynamic universe
@@ -1263,8 +1302,6 @@ with tab8:
         st.info("⚠️ Debug Mode is turned OFF.")
 
 # --- TAB 9: AI LEARNINGS MEMORY (WITH AUTO-GENERATE BUTTON) ---
-# Replace your current Tab 9 block (around lines 530-550) with this complete, copy-pasteable version:
-
 with tab9:
     st.header("🧠 AI Quantitative Self-Reflection Memory (Cloud Stored)")
     st.write("Automatically analyze past trade wins and losses from your recommendations ledger to synthesize tactical trading learnings, rules, and behavioral adjustments.")
@@ -1283,7 +1320,7 @@ with tab9:
                 if not openrouter_key:
                     st.error("Please provide OpenRouter API Key in the sidebar.")
                 else:
-                    client = OpenAI(base_url="https://openrouter.ai/api/v1", api_key=openrouter_key)
+                    client = OpenAI(base_url="[https://openrouter.ai/api/v1](https://openrouter.ai/api/v1)", api_key=openrouter_key)
                     
                     analysis_prompt = f"""
                     You are an expert Lead Quant Strategist. Analyze our closed trade outcomes and recent audit reports to synthesize robust trading rules and self-reflection learnings for our AI platform.
