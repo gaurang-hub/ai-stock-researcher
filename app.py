@@ -298,7 +298,7 @@ def fetch_hybrid_news():
             log["status"] = f"ERROR: {e}"
         debug_logs.append(log)
 
-    final_headlines = master_headlines[:120]
+    final_headlines = master_headlines
     now_str = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     try:
         conn = get_db_connection()
@@ -489,6 +489,34 @@ tab1, tab2, tab3, tab4, tab5, tab6, tab7, tab8, tab9, tab10 = st.tabs([
     "🗄️ DB Management"
 ])
 
+def compact_news_headlines_via_llm(client: OpenAI, headlines: list[str], batch_size: int = 50) -> list[str]:
+    if not headlines or not isinstance(headlines, list):
+        return []
+    compacted_items: list[str] = []
+    for start in range(0, len(headlines), batch_size):
+        batch = headlines[start : start + batch_size]
+        compact_prompt = (
+            "Compress every news headline below into a concise, information-dense line. "
+            "Do not drop any headline, company/ticker, price, percentage, rating, deal, or macro catalyst. "
+            "Strip redundant source brackets and filler words. Return ONLY a JSON array of strings.\n\n"
+            f"Headlines ({len(batch)} items):\n{json.dumps(batch)}"
+        )
+        try:
+            raw_out, _ = call_openrouter_free(
+                client=client,
+                messages=[{"role": "user", "content": compact_prompt}],
+                temperature=0.2,
+            )
+            match = re.search(r"```json\s*(\[[\s\S]*?\])\s*```", raw_out) or re.search(r"(\[[\s\S]*\])", raw_out)
+            parsed_batch = json.loads(match.group(1)) if match else None
+            if isinstance(parsed_batch, list) and parsed_batch:
+                compacted_items.extend([str(x).strip() for x in parsed_batch if str(x).strip()])
+            else:
+                compacted_items.extend([line.lstrip("-*• ").strip() for line in raw_out.splitlines() if line.strip()])
+        except Exception:
+            compacted_items.extend(batch)
+    return compacted_items
+
 # --- TAB 1: DUAL-WORKFLOW RESEARCH ENGINE (BUTTON 1 & BUTTON 2) ---
 def is_valid_telemetry(item: dict) -> bool:
     if not isinstance(item, dict):
@@ -579,7 +607,7 @@ with tab1:
                 progress_bar.progress(15)
 
                 news_headlines, _ = fetch_hybrid_news()
-                prompt_headlines = news_headlines[:35] if isinstance(news_headlines, list) else news_headlines
+                prompt_headlines = news_headlines if isinstance(news_headlines, list) else news_headlines
                 regime = detect_market_regime()
 
                 db_learnings = get_db_learnings()
@@ -619,12 +647,18 @@ with tab1:
 
                 client = OpenAI(base_url="https://openrouter.ai/api/v1", api_key=openrouter_key)
 
+                compacted_headlines = compact_news_headlines_via_llm(client, all_headlines)
+                st.session_state.debug_logs["news_compaction_stats"] = {
+                    "raw_headline_count": len(all_headlines),
+                    "compacted_headline_count": len(compacted_headlines),
+                }
+
                 payload_step1 = {
                     "user_mandate": user_initial_context,
                     "market_regime": regime,
                     "ai_learnings_memory": db_learnings,
                     "current_portfolio": current_portfolio,
-                    "news_headlines": prompt_headlines,
+                    "news_headlines": compacted_headlines,
                     "previous_active_recommendations": recent_recs_df.to_dict(orient="records"),
                 }
                 st.session_state.debug_logs["step1_payload"] = payload_step1
@@ -742,7 +776,7 @@ with tab1:
                     "ai_learnings_memory": db_learnings,
                     "current_portfolio": current_portfolio,
                     "telemetry": valid_payload,
-                    "news_headlines": prompt_headlines,
+                    "news_headlines": compacted_headlines,
                 }
                 st.session_state.debug_logs["step2_payload"] = payload_step2
 
