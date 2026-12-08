@@ -20,7 +20,7 @@ import sqlitecloud
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 
 # --- APP VERSION CONFIG ---
-APP_VERSION = "v34.3.2-openrouter-free-telemetry-fix"
+APP_VERSION = "v34.3.3-openrouter-free-retry"
 LAST_UPDATED = datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
 
 st.set_page_config(page_title="AI Stock Researcher & Quantitative Lab", layout="wide")
@@ -501,23 +501,38 @@ def call_openrouter_free(
     client: OpenAI,
     messages: list,
     temperature: float = 0.5,
+    retries: int = 3,
 ) -> tuple[str, str]:
-    """Direct call to OpenRouter's free router model."""
-    resp = client.chat.completions.create(
-        model="openrouter/free",
-        messages=messages,
-        temperature=temperature,
-    )
-    if not resp or not getattr(resp, "choices", None):
-        raise ValueError("openrouter/free returned no choices.")
+    """Call openrouter/free with retry handling for intermittent empty free-model responses."""
+    last_err = "openrouter/free returned an empty response."
+    for attempt in range(1, retries + 1):
+        try:
+            resp = client.chat.completions.create(
+                model="openrouter/free",
+                messages=messages,
+                temperature=temperature,
+            )
+            if resp and getattr(resp, "choices", None):
+                msg = getattr(resp.choices[0], "message", None)
+                text = (getattr(msg, "content", None) or "").strip()
+                if not text:
+                    reasoning_fallback = getattr(msg, "reasoning", None) or getattr(msg, "reasoning_content", None) or ""
+                    if isinstance(reasoning_fallback, str) and reasoning_fallback.strip():
+                        text = reasoning_fallback.strip()
+                if text:
+                    used_model = getattr(resp, "model", "openrouter/free") or "openrouter/free"
+                    return text, used_model
+                finish_reason = getattr(resp.choices[0], "finish_reason", "unknown")
+                last_err = f"openrouter/free returned an empty response (finish_reason={finish_reason})."
+            else:
+                last_err = "openrouter/free returned no choices."
+        except Exception as e:
+            last_err = f"openrouter/free error: {e}"
 
-    msg = getattr(resp.choices[0], "message", None)
-    text = (getattr(msg, "content", None) or "").strip()
-    if not text:
-        raise ValueError("openrouter/free returned an empty response.")
+        if attempt < retries:
+            time.sleep(1.2 * attempt)
 
-    used_model = getattr(resp, "model", "openrouter/free") or "openrouter/free"
-    return text, used_model
+    raise ValueError(last_err)
 
 
 with tab1:
@@ -564,7 +579,7 @@ with tab1:
                 progress_bar.progress(15)
 
                 news_headlines, _ = fetch_hybrid_news()
-                prompt_headlines = news_headlines[:60] if isinstance(news_headlines, list) else news_headlines
+                prompt_headlines = news_headlines[:35] if isinstance(news_headlines, list) else news_headlines
                 regime = detect_market_regime()
 
                 db_learnings = get_db_learnings()
@@ -586,19 +601,20 @@ with tab1:
                     for r in port_rows
                 ]
 
-                # AUTO-ANALYZE WIN/LOSS AUDIT DATA & UPDATE LEARNINGS
+                # AUTO-ANALYZE WIN/LOSS AUDIT DATA & UPDATE LEARNINGS (ONCE PER DAY)
                 if not completed_trades.empty:
                     wins = len(completed_trades[completed_trades["outcome"].str.contains("Win", na=False)])
                     losses = len(completed_trades[completed_trades["outcome"].str.contains("Loss", na=False)])
                     win_rate = (wins / (wins + losses) * 100) if (wins + losses) > 0 else 0
 
-                    analysis_note = (
-                        f"\n\n[Auto-Analysis {datetime.date.today()}]: Total Closed Trades: {len(completed_trades)} "
+                    today_tag = f"[Auto-Analysis {datetime.date.today()}]:"
+                    analysis_line = (
+                        f"{today_tag} Total Closed Trades: {len(completed_trades)} "
                         f"| Wins: {wins} | Losses: {losses} | Win Rate: {win_rate:.1f}%. "
                         f"Prioritize setups matching winning patterns and avoid characteristics of closed losses."
                     )
-                    if analysis_note.strip() not in db_learnings:
-                        db_learnings += analysis_note
+                    if today_tag not in db_learnings:
+                        db_learnings = f"{db_learnings}\n\n{analysis_line}"
                         set_db_learnings(db_learnings)
 
                 client = OpenAI(base_url="https://openrouter.ai/api/v1", api_key=openrouter_key)
@@ -619,7 +635,7 @@ with tab1:
                 ### DATA PROVIDED TO YOU:
 1. **User Investment Mandate**: "{user_initial_context}"
 2. **Current Market Regime & India VIX**: {json.dumps(regime)}
-3. **AI Self-Reflection Learnings**: {db_learnings}
+3. **AI Self-Reflection Learnings**: {db_learnings[:4000]}
 4. **User's Existing Portfolio Holdings**: {json.dumps(current_portfolio)}
 5. **News Headlines Corpus**: {json.dumps(prompt_headlines)}
 
@@ -735,7 +751,7 @@ with tab1:
 
                 ### DATA PROVIDED TO YOU:
 1. **User Investment Mandate**: "{user_initial_context}"
-2. **AI Self-Reflection Learnings & Win/Loss Rules**: {db_learnings}
+2. **AI Self-Reflection Learnings & Win/Loss Rules**: {db_learnings[:4000]}
 3. **User's Current Portfolio Holdings**: {json.dumps(current_portfolio)}
 4. **Excluded Invalid / Zero-Price Tickers**: {json.dumps(dropped_tickers)}
 5. **News Headlines Corpus**: {json.dumps(prompt_headlines)}
@@ -782,11 +798,7 @@ with tab1:
 
                 final_report, step2_model_used = call_openrouter_free(
                     client=client,
-                    messages=[
-                        {"role": "user", "content": step1_prompt},
-                        {"role": "assistant", "content": raw_res1},
-                        {"role": "user", "content": step2_prompt},
-                    ],
+                    messages=[{"role": "user", "content": step2_prompt}],
                     temperature=0.3,
                 )
                 st.session_state.debug_logs["step2_model"] = step2_model_used
@@ -950,7 +962,6 @@ with tab1:
                 news_headlines, _ = fetch_hybrid_news()
                 regime = detect_market_regime()
                 
-                # Fetch user's portfolio and active recommendations to ensure they are evaluated by the consensus models
                 conn = get_db_connection()
                 port_rows = conn.execute("SELECT ticker FROM portfolio").fetchall()
                 rec_rows = conn.execute("SELECT ticker FROM recommendations WHERE status = 'Active'").fetchall()
@@ -958,14 +969,12 @@ with tab1:
                 
                 priority_tickers = list(dict.fromkeys([r[0] for r in port_rows] + [r[0] for r in rec_rows]))
                 
-                # Dynamic Universe: Combine priority holdings with top news-driven tickers and high-liquidity NSE large/mid caps
                 dynamic_universe = list(dict.fromkeys(priority_tickers + [
                     "RELIANCE.NS", "TCS.NS", "HDFCBANK.NS", "INFY.NS", "ICICIBANK.NS", 
                     "ITC.NS", "SBIN.NS", "BHARTIARTL.NS", "LTIM.NS", "TRENT.NS", 
                     "KPITTECH.NS", "ETERNAL.NS", "MARUTI.NS", "SUNPHARMA.NS", "TITAN.NS"
                 ]))
                 
-                # Fetch live telemetry for the dynamic universe
                 market_data = [get_cached_or_live_metrics(t) for t in dynamic_universe]
                 client = OpenAI(base_url="https://openrouter.ai/api/v1", api_key=openrouter_key)
                 
@@ -1003,8 +1012,11 @@ with tab1:
                 }}
                 ```
                 """
-                c_res = client.chat.completions.create(model="openrouter/free", messages=[{"role": "user", "content": prompt_c}], temperature=0.2)
-                raw_c_res = c_res.choices[0].message.content or ""
+                raw_c_res, _ = call_openrouter_free(
+                    client=client,
+                    messages=[{"role": "user", "content": prompt_c}],
+                    temperature=0.2,
+                )
                 
                 st.markdown("### 🌍 10-Strategy Consensus Engine Results")
                 try:
@@ -1060,12 +1072,10 @@ with tab2:
             for dim, val in breakdown.items():
                 st.markdown(f"**{dim}** &nbsp;&nbsp;&nbsp;&nbsp; `{val}/100`")
                 try:
-                    # Safely convert to float, default to 0.0 if conversion fails
                     numeric_val = float(val)
                 except (ValueError, TypeError):
                     numeric_val = 0.0
                 
-                # Ensure progress bar value stays strictly between 0.0 and 1.0
                 progress_val = min(max(numeric_val / 100.0, 0.0), 1.0)
                 st.progress(progress_val)
                 st.write("")
@@ -1340,8 +1350,11 @@ with tab9:
                     Return ONLY the synthesized Markdown content.
                     """
                     
-                    res = client.chat.completions.create(model="openrouter/free", messages=[{"role": "user", "content": analysis_prompt}], temperature=0.3)
-                    new_synth_learnings = res.choices[0].message.content or current_learnings
+                    new_synth_learnings, _ = call_openrouter_free(
+                        client=client,
+                        messages=[{"role": "user", "content": analysis_prompt}],
+                        temperature=0.3,
+                    )
                     
                     set_db_learnings(new_synth_learnings)
                     current_learnings = new_synth_learnings
