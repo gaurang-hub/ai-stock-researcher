@@ -20,7 +20,7 @@ import sqlitecloud
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 
 # --- APP VERSION CONFIG ---
-APP_VERSION = "v34.4.1-full-news-llm-compaction-fix"
+APP_VERSION = "v35.0.0-enriched-telemetry-payload-optimization"
 LAST_UPDATED = datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
 
 st.set_page_config(page_title="AI Stock Researcher & Quantitative Lab", layout="wide")
@@ -172,6 +172,10 @@ def init_db():
         cursor.execute('''CREATE TABLE IF NOT EXISTS system_memory (key TEXT PRIMARY KEY, content TEXT)''')
         cursor.execute('''CREATE TABLE IF NOT EXISTS app_config (key TEXT PRIMARY KEY, value TEXT)''')
         cursor.execute('''CREATE TABLE IF NOT EXISTS audit_reports (date_str TEXT PRIMARY KEY, report_markdown TEXT)''')
+        try:
+            cursor.execute("ALTER TABLE recommendations ADD COLUMN closed_date TEXT")
+        except Exception:
+            pass  # column already exists
         conn.commit()
         conn.close()
         logging.info("Database initialized successfully.")
@@ -337,6 +341,198 @@ def get_live_nse_price(ticker: str) -> float:
         logging.error(f"Live price fetch failed for {sym}: {e}")
         return 0.0
 
+METRICS_SCHEMA = 2  # bump to invalidate older cached telemetry payloads
+
+
+def _num(x):
+    try:
+        v = float(x)
+        return None if v != v else v
+    except (TypeError, ValueError):
+        return None
+
+
+def _stmt_value(df, labels, col=0):
+    """First available row value from a yfinance statement DataFrame."""
+    try:
+        if df is None or df.empty:
+            return None
+        for lab in labels:
+            if lab in df.index:
+                series = df.loc[lab].dropna()
+                if len(series) > col:
+                    return _num(series.iloc[col])
+    except Exception:
+        pass
+    return None
+
+
+def fetch_fundamentals_resilient(stock, current_price):
+    """Fundamentals from .info, falling back to fast_info and financial statements. Missing -> None (never faked)."""
+    try:
+        info = stock.info or {}
+    except Exception:
+        info = {}
+    f = {
+        "pe_ratio": _num(info.get("trailingPE")),
+        "forward_pe": _num(info.get("forwardPE")),
+        "price_to_book": _num(info.get("priceToBook")),
+        "roe": _num(info.get("returnOnEquity")),
+        "debt_to_equity": _num(info.get("debtToEquity")),  # yfinance reports this in percent
+        "profit_margin": _num(info.get("profitMargins")),
+        "revenue_growth": _num(info.get("revenueGrowth")),
+        "earnings_growth": _num(info.get("earningsGrowth")),
+        "dividend_yield": _num(info.get("dividendYield")),
+        "market_cap": _num(info.get("marketCap")),
+        "sector": info.get("sector"),
+        "industry": info.get("industry"),
+        "long_name": info.get("longName") or info.get("shortName"),
+    }
+
+    if f["market_cap"] is None:
+        try:
+            fast = stock.fast_info
+            f["market_cap"] = _num(fast.get("market_cap") if isinstance(fast, dict) else getattr(fast, "market_cap", None))
+        except Exception:
+            pass
+
+    if any(f[k] is None for k in ("roe", "debt_to_equity", "pe_ratio", "revenue_growth", "profit_margin")):
+        try:
+            bs, inc = stock.balance_sheet, stock.financials
+            equity = _stmt_value(bs, ["Stockholders Equity", "Common Stock Equity", "Total Equity Gross Minority Interest"])
+            debt = _stmt_value(bs, ["Total Debt"])
+            net_inc = _stmt_value(inc, ["Net Income", "Net Income Common Stockholders"])
+            rev0 = _stmt_value(inc, ["Total Revenue", "Operating Revenue"], 0)
+            rev1 = _stmt_value(inc, ["Total Revenue", "Operating Revenue"], 1)
+            eps = _stmt_value(inc, ["Diluted EPS", "Basic EPS"])
+            if f["roe"] is None and equity and net_inc is not None and equity > 0:
+                f["roe"] = net_inc / equity
+            if f["debt_to_equity"] is None and equity and debt is not None and equity > 0:
+                f["debt_to_equity"] = debt / equity * 100
+            if f["pe_ratio"] is None and eps and eps > 0 and current_price:
+                f["pe_ratio"] = current_price / eps
+            if f["revenue_growth"] is None and rev0 and rev1:
+                f["revenue_growth"] = rev0 / rev1 - 1
+            if f["profit_margin"] is None and net_inc is not None and rev0:
+                f["profit_margin"] = net_inc / rev0
+        except Exception as e:
+            logging.warning(f"Statement fallback failed: {e}")
+    return f
+
+
+def compute_rich_technicals(hist):
+    """EMA stack (needs ~1y of bars), RSI, MACD, ATR, volume, 52w range, support/resistance, returns."""
+    t = {}
+    if hist is None or hist.empty or "Close" not in hist:
+        return t
+    hist = hist.dropna(subset=["Close"])
+    close = hist["Close"]
+    n = len(close)
+    if n < 20:
+        return t
+    curr = float(close.iloc[-1])
+    if n > 15:
+        rsi = compute_rsi(close).dropna()
+        if not rsi.empty:
+            t["rsi_14"] = round(float(rsi.iloc[-1]), 1)
+
+    ema20 = float(close.ewm(span=20, adjust=False).mean().iloc[-1])
+    ema50 = float(close.ewm(span=50, adjust=False).mean().iloc[-1]) if n >= 50 else None
+    ema200 = float(close.ewm(span=200, adjust=False).mean().iloc[-1]) if n >= 200 else None
+    t["ema_20"] = round(ema20, 2)
+    if ema50 is not None:
+        t["ema_50"] = round(ema50, 2)
+    if ema200 is not None:
+        t["ema_200"] = round(ema200, 2)
+    if ema50 is not None and ema200 is not None:
+        t["trend_alignment"] = "Bullish" if curr > ema50 > ema200 else ("Bearish" if curr < ema50 < ema200 else "Neutral")
+    elif ema50 is not None:
+        t["trend_alignment"] = "Bullish" if curr > ema50 else "Bearish"
+    t["pct_vs_ema20"] = round((curr / ema20 - 1) * 100, 1)
+
+    if n >= 35:
+        _, _, hst = compute_macd(close)
+        t["macd_hist"] = round(float(hst.iloc[-1]), 2)
+        t["macd_state"] = "bullish" if hst.iloc[-1] > 0 else "bearish"
+        t["macd_hist_rising"] = bool(hst.iloc[-1] > hst.iloc[-2])
+
+    if {"High", "Low"}.issubset(hist.columns) and n >= 15:
+        prev_close = close.shift(1)
+        tr = pd.concat(
+            [hist["High"] - hist["Low"], (hist["High"] - prev_close).abs(), (hist["Low"] - prev_close).abs()],
+            axis=1,
+        ).max(axis=1)
+        atr = float(tr.rolling(14).mean().iloc[-1])
+        t["atr_14"] = round(atr, 2)
+        t["atr_pct"] = round(atr / curr * 100, 2)
+        w20, w50 = hist.tail(20), hist.tail(50)
+        t["support_20d"] = round(float(w20["Low"].min()), 2)
+        t["resistance_20d"] = round(float(w20["High"].max()), 2)
+        t["support_50d"] = round(float(w50["Low"].min()), 2)
+        t["resistance_50d"] = round(float(w50["High"].max()), 2)
+        w252 = hist.tail(252)
+        hi, lo = float(w252["High"].max()), float(w252["Low"].min())
+        t["high_52w"], t["low_52w"] = round(hi, 2), round(lo, 2)
+        t["pct_from_52w_high"] = round((curr / hi - 1) * 100, 1)
+
+    if "Volume" in hist and hist["Volume"].tail(20).sum() > 0:
+        vol = hist["Volume"]
+        avg20 = float(vol.tail(20).mean())
+        t["volume_last"] = int(vol.iloc[-1])
+        t["volume_avg_20d"] = int(avg20)
+        t["volume_ratio"] = round(float(vol.iloc[-1]) / avg20, 2) if avg20 else None
+        up = vol.where(close.diff() > 0, 0).tail(20).sum()
+        down = vol.where(close.diff() < 0, 0).tail(20).sum()
+        t["updown_volume_ratio_20d"] = round(float(up / down), 2) if down else None
+        t["avg_traded_value_cr"] = round(avg20 * curr / 1e7, 1)
+
+    for label, days in (("ret_1m_pct", 21), ("ret_3m_pct", 63), ("ret_6m_pct", 126)):
+        if n > days:
+            t[label] = round((curr / float(close.iloc[-days - 1]) - 1) * 100, 1)
+    return t
+
+
+def compute_available_fundamental_score(f):
+    """Score only from data that exists. Returns (score|None, breakdown)."""
+    parts = {}
+    if f.get("roe") is not None:
+        parts["Profitability"] = int(min(max(f["roe"] / 0.25 * 100, 30), 98))
+    if f.get("debt_to_equity") is not None:
+        de = max(f["debt_to_equity"] / 100.0, 0)
+        parts["Financial health"] = int(min(max(80 / (de + 0.2), 30), 95))
+    if f.get("pe_ratio") is not None and f["pe_ratio"] > 0:
+        parts["Valuation"] = int(min(max(30.0 / (f["pe_ratio"] + 5) * 85, 25), 92))
+    g = f.get("revenue_growth") if f.get("revenue_growth") is not None else f.get("earnings_growth")
+    if g is not None:
+        parts["Growth"] = int(min(max(50 + g * 200, 20), 95))
+    if not parts:
+        return None, {}
+    return int(round(sum(parts.values()) / len(parts))), parts
+
+
+def compact_telemetry_for_llm(m):
+    """Flat, rounded, None-free view of one ticker's telemetry (far fewer tokens than the raw payload)."""
+    f = dict(m.get("fundamentals") or {})
+    t = dict(m.get("technicals") or {})
+    out = {"ticker": m.get("ticker"), "name": f.get("long_name"), "sector": f.get("sector"), "price": f.get("current_price")}
+    if f.get("market_cap"):
+        out["mcap_cr"] = round(f["market_cap"] / 1e7)
+    for k in ("pe_ratio", "forward_pe", "price_to_book", "debt_to_equity"):
+        if f.get(k) is not None:
+            out[k] = round(f[k], 1)
+    for k, name in (("roe", "roe_pct"), ("profit_margin", "margin_pct"),
+                    ("revenue_growth", "rev_growth_pct"), ("earnings_growth", "eps_growth_pct")):
+        if f.get(k) is not None:
+            out[name] = round(f[k] * 100, 1)
+    out.update({k: v for k, v in t.items() if v is not None})
+    if m.get("fundamental_score") is not None:
+        out["fund_score"] = m["fundamental_score"]
+        out["fund_score_basis"] = ",".join((m.get("fundamental_breakdown") or {}).keys())
+    if m.get("data_gaps"):
+        out["data_gaps"] = m["data_gaps"]
+    return {k: v for k, v in out.items() if v is not None}
+
+
 def get_cached_or_live_metrics(ticker_symbol):
     ticker_symbol = normalize_nse_ticker(ticker_symbol)
     try:
@@ -350,73 +546,45 @@ def get_cached_or_live_metrics(ticker_symbol):
             if (datetime.datetime.now() - cached_time).total_seconds() / 3600.0 < 6.0:
                 cached_payload = json.loads(row[0])
                 cached_price = float((cached_payload.get("fundamentals") or {}).get("current_price") or 0)
-                if cached_price > 0:
+                if cached_price > 0 and cached_payload.get("schema") == METRICS_SCHEMA:
                     return cached_payload
     except Exception:
         pass
 
     try:
         stock = yf.Ticker(ticker_symbol)
-        info = {}
-        try:
-            info = stock.info or {}
-        except Exception:
-            info = {}
+        hist = stock.history(period="1y")  # 1y so EMA200 is real; also gives 52w range and volume
 
-        current_price = info.get("currentPrice") or info.get("regularMarketPrice") or 0
-
-        hist_6m = stock.history(period="6mo")
-        if (not current_price or float(current_price) <= 0) and hist_6m is not None and not hist_6m.empty and "Close" in hist_6m:
-            closes = hist_6m["Close"].dropna()
+        current_price = 0.0
+        if hist is not None and not hist.empty and "Close" in hist:
+            closes = hist["Close"].dropna()
             if not closes.empty:
                 current_price = float(closes.iloc[-1])
-
-        if not current_price or float(current_price) <= 0:
+        if current_price <= 0:
             current_price = get_live_nse_price(ticker_symbol)
 
-        fundamentals = {
-            "current_price": round(float(current_price or 0), 2),
-            "pe_ratio": info.get("trailingPE", "N/A"),
-            "roe": info.get("returnOnEquity", "N/A"),
-            "debt_to_equity": info.get("debtToEquity", "N/A"),
-            "market_cap": info.get("marketCap", "N/A"),
-            "sector": info.get("sector", "Unknown"),
-            "long_name": info.get("longName", ticker_symbol),
-        }
+        fundamentals = fetch_fundamentals_resilient(stock, current_price)
+        fundamentals["current_price"] = round(float(current_price or 0), 2)
+        technicals = compute_rich_technicals(hist)
+        score, breakdown = compute_available_fundamental_score(fundamentals)
 
-        technicals = {}
-        if hist_6m is not None and not hist_6m.empty and "Close" in hist_6m:
-            close = hist_6m["Close"].dropna()
-            if len(close) > 15:
-                rsi_series = compute_rsi(close)
-                rsi_clean = rsi_series.dropna()
-                if not rsi_clean.empty:
-                    technicals["rsi_14"] = round(float(rsi_clean.iloc[-1]), 2)
-            if len(close) >= 20:
-                ema_20 = float(close.ewm(span=20, adjust=False).mean().iloc[-1])
-                ema_50 = float(close.ewm(span=50, adjust=False).mean().iloc[-1]) if len(close) >= 50 else ema_20
-                ema_200 = float(close.ewm(span=200, adjust=False).mean().iloc[-1]) if len(close) >= 200 else ema_50
-                curr_p = float(close.iloc[-1])
-                if curr_p > ema_50 > ema_200:
-                    trend = "Bullish"
-                elif curr_p < ema_50 < ema_200:
-                    trend = "Bearish"
-                else:
-                    trend = "Neutral"
-                technicals.update({
-                    "ema_20": round(ema_20, 2),
-                    "ema_50": round(ema_50, 2),
-                    "ema_200": round(ema_200, 2),
-                    "trend_alignment": trend,
-                })
+        gaps = []
+        if "volume_last" not in technicals:
+            gaps.append("volume")
+        if "ema_200" not in technicals:
+            gaps.append("ema_200 (<200 bars history)")
+        for k in ("pe_ratio", "roe", "debt_to_equity", "market_cap", "sector"):
+            if fundamentals.get(k) in (None, ""):
+                gaps.append(k)
 
-        score, breakdown = compute_detailed_fundamental_score(fundamentals, technicals)
         payload = {
+            "schema": METRICS_SCHEMA,
             "ticker": ticker_symbol,
             "fundamentals": fundamentals,
             "technicals": technicals,
             "fundamental_score": score,
             "fundamental_breakdown": breakdown,
+            "data_gaps": gaps,
         }
 
         if float(fundamentals["current_price"]) > 0:
@@ -434,21 +602,13 @@ def get_cached_or_live_metrics(ticker_symbol):
         logging.error(f"Error fetching metrics for {ticker_symbol}: {e}")
         fallback_price = get_live_nse_price(ticker_symbol)
         return {
+            "schema": METRICS_SCHEMA,
             "ticker": ticker_symbol,
-            "fundamentals": {
-                "current_price": fallback_price,
-                "sector": "Unknown",
-                "long_name": ticker_symbol,
-            },
+            "fundamentals": {"current_price": fallback_price, "long_name": ticker_symbol},
             "technicals": {},
-            "fundamental_score": 50,
-            "fundamental_breakdown": {
-                "Profitability": 70,
-                "Growth": 70,
-                "Financial health": 70,
-                "Valuation": 70,
-                "Management quality": 70,
-            },
+            "fundamental_score": None,
+            "fundamental_breakdown": {},
+            "data_gaps": ["all fundamentals", "all technicals", "volume"],
         }
 
 # ==============================================================================
@@ -489,9 +649,319 @@ tab1, tab2, tab3, tab4, tab5, tab6, tab7, tab8, tab9, tab10 = st.tabs([
     "🗄️ DB Management"
 ])
 
-def compact_news_headlines_via_llm(client: OpenAI, headlines: list[str], batch_size: int = 50) -> list[str]:
+import hashlib
+
+RANGE_TOLERANCE = 0.02  # entry/stop may sit 2% outside the 52w range (gaps, rounding)
+
+
+def get_52w_range(ticker: str):
+    """(low, high) over the last year from cached/live telemetry, or (None, None) if unavailable."""
+    try:
+        t = (get_cached_or_live_metrics(ticker) or {}).get("technicals") or {}
+        lo, hi = _num(t.get("low_52w")), _num(t.get("high_52w"))
+        if lo and hi and hi >= lo > 0:
+            return lo, hi
+    except Exception as e:
+        logging.warning(f"52w range lookup failed for {ticker}: {e}")
+    return None, None
+
+
+def validate_recommendation_levels(action, entry, target, stop_loss, low_52w, high_52w):
+    """Return None if the levels are sane, else a short reason string.
+    Entry and stop must lie inside the 52-week range; BUY/WATCH must satisfy stop < entry < target."""
+    entry, target, stop_loss = _num(entry) or 0, _num(target) or 0, _num(stop_loss) or 0
+    if entry <= 0 or target <= 0 or stop_loss <= 0:
+        return "missing/zero entry, target or stop-loss"
+    if str(action).upper() in ("BUY", "WATCH") and not (stop_loss < entry < target):
+        return f"BUY/WATCH needs stop < entry < target (got {stop_loss}/{entry}/{target})"
+    if low_52w and high_52w:
+        lo, hi = low_52w * (1 - RANGE_TOLERANCE), high_52w * (1 + RANGE_TOLERANCE)
+        if not lo <= entry <= hi:
+            return f"entry {entry} outside 52w range {low_52w:.2f}-{high_52w:.2f}"
+        if not lo <= stop_loss <= hi:
+            return f"stop-loss {stop_loss} outside 52w range {low_52w:.2f}-{high_52w:.2f}"
+    return None
+
+
+def find_invalid_recommendations(statuses=None):
+    """Scan the ledger and return [(id, ticker, status, outcome, reason)] for rows with impossible levels.
+    Rows whose 52w range can't be fetched are checked only for basic sanity (never deleted on missing data)."""
+    conn = get_db_connection()
+    q = "SELECT id, ticker, entry, target, stop_loss, status, outcome, reason FROM recommendations"
+    params = ()
+    if statuses:
+        q += f" WHERE status IN ({','.join('?' * len(statuses))})"
+        params = tuple(statuses)
+    rows = conn.execute(q, params).fetchall()
+    conn.close()
+
+    ranges: dict = {}
+    bad = []
+    for rid, ticker, entry, target, sl, status, outcome, reason in rows:
+        if ticker not in ranges:
+            ranges[ticker] = get_52w_range(ticker)
+        lo, hi = ranges[ticker]
+        m = re.match(r"\[(\w+)\]", str(reason or ""))
+        why = validate_recommendation_levels(m.group(1) if m else "BUY", entry, target, sl, lo, hi)
+        if why:
+            bad.append((rid, ticker, status, outcome, why))
+    return bad
+
+
+def delete_recommendations(ids):
+    if not ids:
+        return 0
+    conn = get_db_connection()
+    cur = conn.cursor()
+    for rid in ids:
+        cur.execute("DELETE FROM recommendations WHERE id = ?", (rid,))
+    conn.commit()
+    conn.close()
+    return len(ids)
+
+
+def clean_invalid_recommendations(statuses=None):
+    """Find and delete invalid rows. Returns the list that was removed."""
+    bad = find_invalid_recommendations(statuses)
+    delete_recommendations([b[0] for b in bad])
+    return bad
+
+UNCHANGED_TOLERANCE = 0.02   # entry/target/stop all within 2% of the stored row -> treat as reconfirmation
+COOLDOWN_DAYS = 14           # no re-insert of a ticker closed within this many days...
+COOLDOWN_ENTRY_TOLERANCE = 0.05  # ...unless the new entry differs from the closed one by more than 5%
+
+
+def _within(a, b, tol):
+    a, b = _num(a), _num(b)
+    return bool(a and b and abs(a / b - 1) <= tol)
+
+
+def parse_recommendations_json(text: str) -> list:
+    m = re.search(r"```json\s*(\{.*?\})\s*```", text or "", re.DOTALL | re.IGNORECASE)
+    if not m:
+        raise ValueError(f"LLM failed to return a valid JSON recommendations block. Raw response:\n{text}")
+    recs = json.loads(m.group(1)).get("recommendations", [])
+    if not recs or not isinstance(recs, list):
+        raise ValueError("LLM returned an empty 'recommendations' array.")
+    return recs
+
+
+def save_recommendations(recs_list, user_confidence, checklist_passed) -> dict:
+    """Validate, dedupe and store recommendations. Returns counts and per-item messages."""
+    res = {"inserted": 0, "updated": 0, "reconfirmed": 0, "rejected": [], "cooldown": [], "removed": []}
+    today = datetime.date.today()
+    today_str = str(today)
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    seen_in_batch = set()
+    for r in recs_list:
+        action = str(r.get("action", "BUY")).upper().strip()
+        ticker = normalize_nse_ticker(r.get("ticker", "UNKNOWN"))
+        horizon = str(r.get("horizon", "Medium-Term"))
+        entry = float(r.get("entry", 0) or 0)
+        target = float(r.get("target", 0) or 0)
+        stop_loss = float(r.get("stop_loss", 0) or 0)
+        catalyst = str(r.get("news_catalyst", "Macro trend") or "Macro trend")
+        reason = f"[{action}] " + str(r.get("reason", "AI Pick") or "AI Pick") + f" | 📰 News: {catalyst}"
+        change_notes = str(r.get("change_notes", "Initial or unchanged") or "Initial or unchanged")
+        cap = str(r.get("cap", "Large-Cap") or "Large-Cap")
+
+        lo52, hi52 = get_52w_range(ticker)
+        bad = validate_recommendation_levels(action, entry, target, stop_loss, lo52, hi52)
+        if bad:
+            res["rejected"].append(f"{ticker}: {bad}")
+            continue
+        if ticker in seen_in_batch:
+            res["rejected"].append(f"{ticker}: duplicate ticker in the same response (first one kept)")
+            continue
+        seen_in_batch.add(ticker)
+
+        existing = cursor.execute(
+            "SELECT id, entry, target, stop_loss FROM recommendations WHERE ticker = ? AND status = 'Active'", (ticker,)
+        ).fetchone()
+
+        if existing:
+            if all(_within(new, old, UNCHANGED_TOLERANCE) for new, old in
+                   ((entry, existing[1]), (target, existing[2]), (stop_loss, existing[3]))):
+                cursor.execute(
+                    "UPDATE recommendations SET date = ?, change_notes = ? WHERE id = ?",
+                    (today_str, f"Reconfirmed {today_str} (levels unchanged)", existing[0]),
+                )
+                res["reconfirmed"] += 1
+            else:
+                cursor.execute(
+                    "UPDATE recommendations SET date = ?, horizon = ?, entry = ?, target = ?, stop_loss = ?, reason = ?, change_notes = ? WHERE id = ?",
+                    (today_str, horizon, entry, target, stop_loss, reason, change_notes, existing[0]),
+                )
+                res["updated"] += 1
+            continue
+
+        last_closed = cursor.execute(
+            "SELECT entry, COALESCE(closed_date, date) FROM recommendations WHERE ticker = ? AND status = 'Closed' "
+            "ORDER BY COALESCE(closed_date, date) DESC LIMIT 1", (ticker,)
+        ).fetchone()
+        if last_closed and last_closed[1]:
+            try:
+                age = (today - datetime.date.fromisoformat(str(last_closed[1])[:10])).days
+            except ValueError:
+                age = COOLDOWN_DAYS + 1
+            if age < COOLDOWN_DAYS and _within(entry, last_closed[0], COOLDOWN_ENTRY_TOLERANCE):
+                res["cooldown"].append(f"{ticker}: closed {age}d ago at ~{last_closed[0]}, new entry {entry} is similar")
+                continue
+
+        cursor.execute(
+            "INSERT INTO recommendations (date, ticker, cap, horizon, entry, target, stop_loss, confidence_score, checklist_passed, reason, original_date, change_notes) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (today_str, ticker, cap, horizon, entry, target, stop_loss, user_confidence, checklist_passed, reason, today_str, change_notes),
+        )
+        res["inserted"] += 1
+    conn.commit()
+    conn.close()
+
+    try:  # safety net: sweep Active rows once more
+        res["removed"] = [f"{b[1]}: {b[4]}" for b in clean_invalid_recommendations(statuses=["Active"])]
+    except Exception as e:
+        logging.error(f"Post-save cleanup failed: {e}")
+    return res
+
+
+def show_save_summary(res: dict):
+    st.success(
+        f"Ledger updated: {res['inserted']} new, {res['updated']} updated, {res['reconfirmed']} reconfirmed (unchanged)."
+    )
+    for label, key in (("Rejected (invalid levels / duplicates)", "rejected"),
+                       ("Skipped (cool-down after recent closure)", "cooldown"),
+                       ("Removed by post-save cleanup", "removed")):
+        if res[key]:
+            st.warning(f"{label}: {len(res[key])}\n- " + "\n- ".join(res[key]))
+
+
+MACRO_KEYWORDS = re.compile(
+    r"\b(rbi|repo|inflation|cpi|gdp|fed|fomc|crude|oil|rupee|dollar|dxy|nifty|sensex|fii|dii|budget|tariff|vix|bond|yield)\b",
+    re.IGNORECASE,
+)
+
+
+def local_compact_headlines(headlines: list[str], max_items: int = 120, max_chars: int = 140) -> list[str]:
+    """Zero-cost compaction: strip source tags, dedupe near-duplicates, truncate, cap count."""
+    seen_keys: list[set] = []
+    out: list[str] = []
+    for h in headlines or []:
+        text = re.sub(r"^\[[^\]]{1,40}\]\s*", "", str(h)).strip()
+        text = re.sub(r"\s+[-|–]\s+[A-Z][\w .&']{2,30}$", "", text)  # trailing " - Publisher"
+        if len(text) < 15:
+            continue
+        key = set(re.findall(r"[a-z0-9]{4,}", text.lower()))
+        if key and any(len(key & k) / max(len(key | k), 1) > 0.7 for k in seen_keys):
+            continue
+        seen_keys.append(key)
+        out.append(text[:max_chars])
+        if len(out) >= max_items:
+            break
+    return out
+
+
+def llm_digest(client: OpenAI, text: str, cache_key: str, target_chars: int, instruction: str) -> str:
+    """Summarize long text with one LLM call, cached by content hash so repeat scans cost nothing."""
+    if not text or len(text) <= target_chars:
+        return text
+    digest_key = f"digest::{cache_key}::{hashlib.md5(text.encode('utf-8')).hexdigest()}"
+    cached = get_db_config(digest_key, "")
+    if cached:
+        return cached
+    try:
+        out, _ = call_openrouter_free(
+            client=client,
+            messages=[{"role": "user", "content": f"{instruction}\nMax ~{target_chars} characters. Plain text only.\n\n{text[:30000]}"}],
+            temperature=0.2,
+            label=f"digest:{cache_key}",
+        )
+        out = out.strip()
+        if out:
+            set_db_config(digest_key, out)
+            return out
+    except Exception as e:
+        logging.warning(f"digest failed ({cache_key}): {e}")
+    return text[:target_chars]
+
+
+def select_relevant_headlines(headlines: list[str], telemetry: list[dict], per_ticker: int = 2, macro_cap: int = 12) -> list[str]:
+    """Step-2 news filter: headlines naming a selected company, plus a few macro headlines."""
+    picked: list[str] = []
+    used = set()
+    for m in telemetry:
+        sym = str(m.get("ticker", "")).replace(".NS", "")
+        name = str((m.get("fundamentals") or {}).get("long_name") or "")
+        tokens = [t for t in {sym.lower(), name.split(" ")[0].lower() if name else ""} if len(t) >= 4]
+        hits = 0
+        for i, h in enumerate(headlines):
+            if i not in used and any(t in h.lower() for t in tokens):
+                picked.append(h)
+                used.add(i)
+                hits += 1
+                if hits >= per_ticker:
+                    break
+    macro = 0
+    for i, h in enumerate(headlines):
+        if macro >= macro_cap:
+            break
+        if i not in used and MACRO_KEYWORDS.search(h):
+            picked.append(h)
+            used.add(i)
+            macro += 1
+    return picked
+
+
+def build_step2_prompt(mandate, learnings_digest, portfolio, dropped, news, telemetry_compact, step1_digest="", structured=True) -> str:
+    portfolio_compact = [f"{p['ticker']} x{p['qty']} @ {p['buy_price']}" for p in portfolio] if portfolio else []
+    base = f"""You are an Institutional Portfolio Manager & Quantitative Equity Strategist for the NSE of India.
+
+MANDATE: {mandate}
+LEARNINGS (digest): {learnings_digest}
+STEP-1 THESIS (digest): {step1_digest or 'n/a'}
+PORTFOLIO: {json.dumps(portfolio_compact)}
+EXCLUDED (invalid/zero price): {json.dumps(dropped)}
+RELEVANT NEWS: {json.dumps(news)}
+TELEMETRY (compact JSON; keys absent = data unavailable, also listed in each ticker's `data_gaps`):
+{json.dumps(telemetry_compact, separators=(',', ':'))}
+
+Field notes: volume_ratio = last volume / 20d average; updown_volume_ratio_20d > 1 means accumulation; atr_pct = ATR14 as % of price; support/resistance_* are rolling lows/highs; pct_vs_ema20 is extension from EMA20; roe_pct/margin_pct/growth are percentages; debt_to_equity is in percent; fund_score is computed ONLY from the components named in fund_score_basis (it is not a full scorecard).
+
+RULES:
+1. Never decide on RSI alone: cross-check trend (EMA stack), volume confirmation, MACD, support/resistance, news and fundamentals.
+2. Size stops and targets from ATR and support/resistance, not flat percentages. Quote the R:R you computed.
+3. If a field is in data_gaps, say so and lower conviction; do NOT assume values.
+4. Review each portfolio holding: SELL / TRIM / HOLD. Then give BUY / WATCH ideas."""
+    if structured:
+        base += """
+5. Issue at least 15 opportunities: Short-Term (5), Medium-Term (5), Long-Term (5).
+
+OUTPUT: a concise Markdown report (AI Self-Reflection & Audit Integration; Portfolio Actions; New Opportunities with catalysts and data caveats), then at the very end a fenced ```json block:
+{"recommendations":[{"action":"BUY","ticker":"SYMBOL.NS","cap":"Large-Cap","horizon":"Medium-Term (6 Months)","entry":0,"target":0,"stop_loss":0,"news_catalyst":"...","reason":"...","change_notes":"None or update vs previous."}]}"""
+    else:
+        base += "\n\nOUTPUT: for each ticker give Verdict, Entry, Stop Loss, Target, R:R, and one line of reasoning. Be concise."
+    return base
+
+
+def compact_news_headlines_via_llm(client: OpenAI, headlines: list[str], batch_size: int = 100, llm_threshold_chars: int = 9000) -> list[str]:
+    """Local compaction first; the LLM pass only runs if the result is still large, and results are cached by hash."""
     if not headlines or not isinstance(headlines, list):
         return []
+    headlines = local_compact_headlines(headlines)
+    if sum(len(h) for h in headlines) <= llm_threshold_chars:
+        return headlines
+    cache_key = "news_compact::" + hashlib.md5("\n".join(headlines).encode("utf-8")).hexdigest()
+    cached = get_db_config(cache_key, "")
+    if cached:
+        try:
+            return json.loads(cached)
+        except Exception:
+            pass
+    result = _llm_compact_batches(client, headlines, batch_size)
+    set_db_config(cache_key, json.dumps(result))
+    return result
+
+
+def _llm_compact_batches(client: OpenAI, headlines: list[str], batch_size: int) -> list[str]:
     compacted_items: list[str] = []
     for start in range(0, len(headlines), batch_size):
         batch = headlines[start : start + batch_size]
@@ -506,6 +976,7 @@ def compact_news_headlines_via_llm(client: OpenAI, headlines: list[str], batch_s
                 client=client,
                 messages=[{"role": "user", "content": compact_prompt}],
                 temperature=0.2,
+                label="news_compaction",
             )
             match = re.search(r"```json\s*(\[[\s\S]*?\])\s*```", raw_out) or re.search(r"(\[[\s\S]*\])", raw_out)
             parsed_batch = json.loads(match.group(1)) if match else None
@@ -525,11 +996,69 @@ def is_valid_telemetry(item: dict) -> bool:
     return price > 0
 
 
+def get_model_context_length(model_id: str):
+    """Context window (tokens) for a model, from OpenRouter's public model list (fetched once per session)."""
+    if "_model_ctx" not in st.session_state:
+        try:
+            data = requests.get("https://openrouter.ai/api/v1/models", timeout=8).json().get("data", [])
+            st.session_state["_model_ctx"] = {m["id"]: m.get("context_length") for m in data if m.get("id")}
+        except Exception as e:
+            logging.warning(f"Could not load model context lengths: {e}")
+            st.session_state["_model_ctx"] = {}
+    ctx = st.session_state["_model_ctx"]
+    mid = str(model_id or "")
+    return ctx.get(mid) or ctx.get(mid.split(":")[0]) or ctx.get(mid + ":free")
+
+
+def record_llm_usage(label: str, resp, messages: list, model_id: str):
+    usage = getattr(resp, "usage", None)
+    pt = getattr(usage, "prompt_tokens", None)
+    ct = getattr(usage, "completion_tokens", None)
+    reported = pt is not None
+    ctx = get_model_context_length(model_id)
+    log = st.session_state.setdefault("llm_usage", [])
+    log.append({
+        "time": datetime.datetime.now().strftime("%H:%M:%S"),
+        "step": label,
+        "model": model_id,
+        "usage_reported": reported,
+        "prompt_tokens": int(pt) if reported else None,
+        "completion_tokens": int(ct) if ct is not None else None,
+        "prompt_chars": sum(len(str(m.get("content", ""))) for m in messages),
+        "context_window": ctx,
+        "context_used_pct": round((int(pt) + int(ct or 0)) / ctx * 100, 1) if (reported and ctx) else None,
+    })
+    del log[:-50]
+
+
+def render_llm_usage():
+    log = st.session_state.get("llm_usage") or []
+    if not log:
+        return
+    st.markdown("#### 📏 LLM Context Window Usage")
+    latest = {}
+    for e in log:
+        latest[e["step"]] = e
+    for step, e in latest.items():
+        if not e["usage_reported"]:
+            st.warning(f"{step}: no usage report received from the provider ({e['model']}); "
+                       f"prompt was {e['prompt_chars']:,} characters.")
+        elif e["context_window"]:
+            used = e["prompt_tokens"] + (e["completion_tokens"] or 0)
+            st.progress(min(used / e["context_window"], 1.0),
+                        text=f"{step}: {used:,} / {e['context_window']:,} tokens ({e['context_used_pct']}%) — {e['model']}")
+        else:
+            st.caption(f"{step}: {e['prompt_tokens']:,} prompt tokens (context size unknown for {e['model']})")
+    with st.expander("All LLM calls this session"):
+        st.dataframe(pd.DataFrame(log).iloc[::-1], use_container_width=True)
+
+
 def call_openrouter_free(
     client: OpenAI,
     messages: list,
     temperature: float = 0.5,
     retries: int = 3,
+    label: str = "llm",
 ) -> tuple[str, str]:
     """Call openrouter/free with retry handling for intermittent empty free-model responses."""
     last_err = "openrouter/free returned an empty response."
@@ -549,6 +1078,10 @@ def call_openrouter_free(
                         text = reasoning_fallback.strip()
                 if text:
                     used_model = getattr(resp, "model", "openrouter/free") or "openrouter/free"
+                    try:
+                        record_llm_usage(label, resp, messages, used_model)
+                    except Exception as e:
+                        logging.warning(f"Usage tracking failed: {e}")
                     return text, used_model
                 finish_reason = getattr(resp.choices[0], "finish_reason", "unknown")
                 last_err = f"openrouter/free returned an empty response (finish_reason={finish_reason})."
@@ -575,7 +1108,7 @@ with tab1:
     btn_col1, btn_col2 = st.columns(2)
     with btn_col1:
         run_twostep_scan = st.button(
-            "🚀 Run 2-Step AI Research Scan (News Analysis -> Auto-Fetch -> 15 Recommendations)",
+            "🚀 Run Step 1: AI News Analysis & Ticker Selection",
             type="primary",
             use_container_width=True,
         )
@@ -603,7 +1136,7 @@ with tab1:
             progress_bar = st.progress(0)
 
             try:
-                status_text.markdown("📰 **Step 1/3:** Fetching news feeds & analyzing past AI self-reflection learnings...")
+                status_text.markdown("📰 **Step 1:** Fetching news feeds & analyzing past AI self-reflection learnings...")
                 progress_bar.progress(15)
 
                 all_headlines, _ = fetch_hybrid_news()
@@ -648,18 +1181,29 @@ with tab1:
                 client = OpenAI(base_url="https://openrouter.ai/api/v1", api_key=openrouter_key)
 
                 compacted_headlines = compact_news_headlines_via_llm(client, all_headlines)
+                learnings_digest = llm_digest(
+                    client, db_learnings, "learnings", 1500,
+                    "Condense these trading learnings into the key actionable win/loss rules and patterns to repeat or avoid.",
+                )
+                st.session_state["step1_news"] = compacted_headlines
+                st.session_state["step1_learnings_digest"] = learnings_digest
+                st.session_state["step1_portfolio"] = current_portfolio
                 st.session_state.debug_logs["news_compaction_stats"] = {
                     "raw_headline_count": len(all_headlines),
                     "compacted_headline_count": len(compacted_headlines),
+                    "raw_chars": sum(len(h) for h in all_headlines),
+                    "compacted_chars": sum(len(h) for h in compacted_headlines),
+                    "learnings_chars_raw": len(db_learnings),
+                    "learnings_chars_sent": len(learnings_digest),
                 }
 
                 payload_step1 = {
                     "user_mandate": user_initial_context,
                     "market_regime": regime,
-                    "ai_learnings_memory": db_learnings,
+                    "ai_learnings_memory": learnings_digest,
                     "current_portfolio": current_portfolio,
                     "news_headlines": compacted_headlines,
-                    "previous_active_recommendations": recent_recs_df.to_dict(orient="records"),
+                    "previous_active_recommendations": recent_recs_df.head(30).to_dict(orient="records"),
                 }
                 st.session_state.debug_logs["step1_payload"] = payload_step1
 
@@ -669,9 +1213,9 @@ with tab1:
                 ### DATA PROVIDED TO YOU:
 1. **User Investment Mandate**: "{user_initial_context}"
 2. **Current Market Regime & India VIX**: {json.dumps(regime)}
-3. **AI Self-Reflection Learnings**: {db_learnings[:4000]}
-4. **User's Existing Portfolio Holdings**: {json.dumps(current_portfolio)}
-5. **News Headlines Corpus**: {json.dumps(compacted_headlines)}
+3. **AI Self-Reflection Learnings (digest)**: {learnings_digest}
+4. **User's Existing Portfolio Holdings**: {json.dumps(current_portfolio, separators=(',', ':'))}
+5. **News Headlines Corpus**: {json.dumps(compacted_headlines, separators=(',', ':'))}
 
                 ### STEP 1 TASK & INSTRUCTIONS:
                 Using your financial analysis and the news corpus provided above:
@@ -693,6 +1237,7 @@ with tab1:
                     client=client,
                     messages=[{"role": "user", "content": step1_prompt}],
                     temperature=0.6,
+                    label="step1_tickers",
                 )
                 st.session_state.debug_logs["step1_model"] = step1_model_used
 
@@ -756,166 +1301,11 @@ with tab1:
                 step1_live_prices = {t: get_live_nse_price(t) for t in extracted_tickers}
                 st.session_state["step1_live_prices"] = step1_live_prices
 
-                progress_bar.progress(60)
-                status_text.markdown("📊 **Step 2/3:** Fetching live stock telemetry & filtering valid setups...")
-
-                raw_market_payload = [get_cached_or_live_metrics(t) for t in extracted_tickers]
-                valid_payload = [m for m in raw_market_payload if is_valid_telemetry(m)]
-                dropped_tickers = [
-                    (m or {}).get("ticker", "UNKNOWN")
-                    for m in raw_market_payload
-                    if not is_valid_telemetry(m)
-                ]
-
-                if not valid_payload:
-                    raise ValueError("No tickers passed live telemetry & trend validation in Step 2.")
-
-                payload_step2 = {
-                    "selected_tickers": [m.get("ticker") for m in valid_payload],
-                    "excluded_invalid_tickers": dropped_tickers,
-                    "ai_learnings_memory": db_learnings,
-                    "current_portfolio": current_portfolio,
-                    "telemetry": valid_payload,
-                    "news_headlines": compacted_headlines,
-                }
-                st.session_state.debug_logs["step2_payload"] = payload_step2
-
-                step2_prompt = f"""
-                You are an Institutional Portfolio Manager & Quantitative Equity Strategist for the National Stock Exchange (NSE) of India.
-
-                ### DATA PROVIDED TO YOU:
-1. **User Investment Mandate**: "{user_initial_context}"
-2. **AI Self-Reflection Learnings & Win/Loss Rules**: {db_learnings[:4000]}
-3. **User's Current Portfolio Holdings**: {json.dumps(current_portfolio)}
-4. **Excluded Invalid / Zero-Price Tickers**: {json.dumps(dropped_tickers)}
-5. **News Headlines Corpus**: {json.dumps(compacted_headlines)}
-6. **Verified Live Telemetry (Only valid prices & technicals)**:
-                {json.dumps(valid_payload, indent=2)}
-
-                ### STEP 2 TASK & DECISION RULES:
-                Using your institutional expertise, AI Learnings, news corpus, and verified live telemetry:
-1. **No RSI-Only Bias**: Never recommend a trade on RSI alone. Cross-reference momentum/RSI with trend alignment, volume/volatility, support/resistance, news catalysts, and fundamentals.
-2. **Volatility-Aware Risk Management**: Anchor entry near current market price and scale stop-loss and target to volatility/ATR and structure rather than a blind flat percentage; flag when fundamental fields (`pe_ratio`, `roe_pct`, `debt_to_equity`) are `"N/A"` and lower conviction accordingly.
-3. **Portfolio Review (SELL, TRIM, or HOLD)**: Evaluate all portfolio holdings against live prices and win/loss learnings, issuing explicit **SELL**, **TRIM**, or **HOLD** actions.
-4. **New NSE Opportunities (BUY / WATCH)**: Issue **at least 15 opportunities** divided across Short-Term (5), Medium-Term (5), and Long-Term (5) horizons.
-5. **Self-Reflection Update**: Explain how historical win/loss data and telemetry gaps shaped your conclusions.
-
-                ### REQUIRED OUTPUT FORMAT:
-                First, write a clear, structured Markdown research report organized into:
-- **AI Self-Reflection & Win/Loss Audit Integration**
-- **Portfolio Actions (Sell / Trim / Hold)**
-- **New NSE Opportunities (Short, Medium, Long Term with News Catalysts & Data Caveats)**
-
-                Second, at the very end of your response, you MUST include a strict fenced JSON block under ```json with the exact schema below:
-                ```json
-                {{
-                  "recommendations": [
-                    {{
-                      "action": "BUY",
-                      "ticker": "SYMBOL.NS",
-                      "cap": "Large-Cap",
-                      "horizon": "Medium-Term (6 Months)",
-                      "entry": 3800.0,
-                      "target": 4200.0,
-                      "stop_loss": 3650.0,
-                      "news_catalyst": "Specific headline or macro factor",
-                      "reason": "Multi-factor technical, fundamental, risk/reward, and learnings rationale.",
-                      "change_notes": "None or update vs previous."
-                    }}
-                  ]
-                }}
-                ```
-                """
-
-                progress_bar.progress(85)
-                status_text.markdown("🤖 **Step 3/3:** Generating recommendations & updating database ledger...")
-
-                final_report, step2_model_used = call_openrouter_free(
-                    client=client,
-                    messages=[{"role": "user", "content": step2_prompt}],
-                    temperature=0.3,
-                )
-                st.session_state.debug_logs["step2_model"] = step2_model_used
-
-                match2 = re.search(r"```json\s*(\{.*?\})\s*```", final_report, re.DOTALL)
-                if not match2:
-                    raise ValueError(
-                        f"LLM failed to return a valid JSON recommendations block in Step 2. Raw response:\n{final_report}"
-                    )
-
-                parsed = json.loads(match2.group(1))
-                recs_list = parsed.get("recommendations", [])
-                if not recs_list or not isinstance(recs_list, list):
-                    raise ValueError("LLM returned an empty 'recommendations' array in Step 2 JSON.")
-
                 progress_bar.progress(100)
                 status_text.success(
-                    f"Scan complete! {len(recs_list)} recommendations synchronized with AI Learnings & Win/Loss analysis."
+                    f"Step 1 complete: {len(extracted_tickers)} tickers selected. "
+                    "Review them below, then click Step 2 to fetch financials and generate recommendations."
                 )
-
-                conn = get_db_connection()
-                cursor = conn.cursor()
-                today_str = str(datetime.date.today())
-
-                for r in recs_list:
-                    action = str(r.get("action", "BUY")).upper().strip()
-                    ticker = normalize_nse_ticker(r.get("ticker", "UNKNOWN"))
-                    horizon = str(r.get("horizon", "Medium-Term"))
-                    entry = float(r.get("entry", 0) or 0)
-                    target = float(r.get("target", 0) or 0)
-                    stop_loss = float(r.get("stop_loss", 0) or 0)
-                    catalyst = str(r.get("news_catalyst", "Macro trend") or "Macro trend")
-                    reason = (
-                        f"[{action}] "
-                        + str(r.get("reason", "AI Pick") or "AI Pick")
-                        + f" | 📰 News: {catalyst}"
-                    )
-                    change_notes = str(r.get("change_notes", "Initial or unchanged") or "Initial or unchanged")
-                    cap = str(r.get("cap", "Large-Cap") or "Large-Cap")
-
-                    cursor.execute(
-                        "SELECT id FROM recommendations WHERE ticker = ? AND status = 'Active'",
-                        (ticker,),
-                    )
-                    existing = cursor.fetchone()
-
-                    if existing:
-                        cursor.execute(
-                            "UPDATE recommendations SET date = ?, horizon = ?, entry = ?, target = ?, stop_loss = ?, reason = ?, change_notes = ? WHERE id = ?",
-                            (today_str, horizon, entry, target, stop_loss, reason, change_notes, existing[0]),
-                        )
-                    else:
-                        cursor.execute(
-                            "INSERT INTO recommendations (date, ticker, cap, horizon, entry, target, stop_loss, confidence_score, checklist_passed, reason, original_date, change_notes) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                            (
-                                today_str,
-                                ticker,
-                                cap,
-                                horizon,
-                                entry,
-                                target,
-                                stop_loss,
-                                user_confidence,
-                                checklist_passed,
-                                reason,
-                                today_str,
-                                change_notes,
-                            ),
-                        )
-                conn.commit()
-                conn.close()
-
-                conn = get_db_connection()
-                cursor = conn.cursor()
-                cursor.execute(
-                    "INSERT OR REPLACE INTO audit_reports (date_str, report_markdown) VALUES (?, ?)",
-                    (str(datetime.date.today()), final_report),
-                )
-                conn.commit()
-                conn.close()
-
-                st.markdown("---")
-                st.markdown(final_report)
 
             except Exception as e:
                 logging.error(f"Error in two-step scan: {e}")
@@ -962,17 +1352,34 @@ with tab1:
                 else:
                     client = OpenAI(base_url="https://openrouter.ai/api/v1", api_key=openrouter_key)
 
-                    step2_prompt = f"""
-                    Step 2 Task: Using ONLY the verified live stock telemetry below (never relying on RSI alone; cross-referencing trend, volume, risk/reward, and noting missing fundamental fields as N/A), provide final trade recommendations (Entry, Target, Stop Loss, Verdict):
-                    Verified Telemetry: {json.dumps(valid_payload, indent=2)}
-                    """
+                    news_pool = st.session_state.get("step1_news") or local_compact_headlines(fetch_hybrid_news()[0])
+                    telemetry_compact = [compact_telemetry_for_llm(m) for m in valid_payload]
+                    step2_prompt = build_step2_prompt(
+                        user_initial_context,
+                        st.session_state.get("step1_learnings_digest") or get_db_learnings()[:1500],
+                        st.session_state.get("step1_portfolio") or [],
+                        dropped_tickers,
+                        select_relevant_headlines(news_pool, valid_payload),
+                        telemetry_compact,
+                        (st.session_state.get("step1_reasoning") or "")[:1500],
+                        structured=True,
+                    )
+                    st.session_state.debug_logs["step2_payload"] = {"telemetry": telemetry_compact}
+                    st.session_state.debug_logs["step2_prompt_chars"] = len(step2_prompt)
                     final_rep, _ = call_openrouter_free(
                         client=client,
                         messages=[{"role": "user", "content": step2_prompt}],
                         temperature=0.3,
+                        label="step2_recommendations",
                     )
                     st.markdown("### 📋 Final AI Trade Recommendations")
                     st.markdown(final_rep)
+
+                    try:
+                        show_save_summary(save_recommendations(parse_recommendations_json(final_rep), user_confidence, checklist_passed))
+                    except Exception as e:
+                        logging.error(f"Standalone step 2 save failed: {e}")
+                        st.error(f"Recommendations were generated but not saved: {e}")
 
                     try:
                         conn = get_db_connection()
@@ -985,6 +1392,8 @@ with tab1:
                         conn.close()
                     except Exception:
                         pass
+
+    render_llm_usage()
 
     # BUTTON 2: 10-STRATEGY CONSENSUS ENGINE (DYNAMIC UNIVERSE & TALLY TABLE)
     if run_consensus:
@@ -1017,7 +1426,7 @@ with tab1:
                 
                 ### DATA PROVIDED:
                 1. **Market Regime**: {json.dumps(regime)}
-                2. **Dynamic Stock Universe & Live Telemetry**: {json.dumps(market_data, indent=2)}
+                2. **Dynamic Stock Universe & Live Telemetry**: {json.dumps([compact_telemetry_for_llm(m) for m in market_data], separators=(",", ":"))}
                 
                 ### TASK:
                 Run 10 distinct institutional investment models on this universe:
@@ -1050,6 +1459,7 @@ with tab1:
                     client=client,
                     messages=[{"role": "user", "content": prompt_c}],
                     temperature=0.2,
+                    label="consensus",
                 )
                 
                 st.markdown("### 🌍 10-Strategy Consensus Engine Results")
@@ -1093,14 +1503,16 @@ with tab2:
     if screener_ticker:
         with st.spinner(f"Scoring {screener_ticker}..."):
             data = get_cached_or_live_metrics(screener_ticker)
-            score = data.get("fundamental_score", 82)
+            score = data.get("fundamental_score")
             breakdown = data.get("fundamental_breakdown", {})
             fund = data.get("fundamentals", {})
             
             st.subheader(f"📌 {fund.get('long_name', screener_ticker)} ({screener_ticker})")
             
             st.markdown(f"### Illustrative fundamental score")
-            st.markdown(f"<h1 style='color: #2e7d32; font-size: 48px; margin: 0;'>{score}/100</h1>", unsafe_allow_html=True)
+            st.markdown(f"<h1 style='color: #2e7d32; font-size: 48px; margin: 0;'>{score if score is not None else 'N/A'}{'/100' if score is not None else ''}</h1>", unsafe_allow_html=True)
+            if data.get("data_gaps"):
+                st.caption("Missing data: " + ", ".join(data["data_gaps"]))
             st.markdown("---")
             
             for dim, val in breakdown.items():
@@ -1143,8 +1555,8 @@ with tab3:
                         )
                         if new_outcome:
                             cursor.execute(
-                                "UPDATE recommendations SET outcome = ?, status = 'Closed' WHERE id = ?",
-                                (new_outcome, rec_id)
+                                "UPDATE recommendations SET outcome = ?, status = 'Closed', closed_date = ? WHERE id = ?",
+                                (new_outcome, str(datetime.date.today()), rec_id)
                             )
                             updates_count += 1
                 conn.commit()
@@ -1220,6 +1632,29 @@ with tab3:
 
     if st.session_state.get("last_portfolio_saved_msg"):
         st.success(st.session_state.pop("last_portfolio_saved_msg"))
+
+    st.markdown("---")
+    st.subheader("🧹 Clean Invalid Recommendations")
+    st.caption("Finds rows whose entry or stop-loss lies outside the stock's 52-week range (or whose levels are zero / out of order). "
+               "These can falsely register as losses. Scan first, review, then delete.")
+    if st.button("🔍 Scan for Invalid Recommendations"):
+        with st.spinner("Checking every recommendation against its 52-week range..."):
+            try:
+                st.session_state["invalid_recs"] = find_invalid_recommendations()
+            except Exception as e:
+                st.error(f"Scan failed: {e}")
+    if st.session_state.get("invalid_recs") is not None:
+        bad = st.session_state["invalid_recs"]
+        if not bad:
+            st.success("No invalid recommendations found.")
+        else:
+            st.warning(f"{len(bad)} invalid recommendation(s) found.")
+            st.dataframe(pd.DataFrame(bad, columns=["id", "ticker", "status", "outcome", "problem"]), use_container_width=True)
+            if st.button(f"🗑️ Delete these {len(bad)} rows"):
+                n = delete_recommendations([b[0] for b in bad])
+                st.session_state["invalid_recs"] = None
+                st.success(f"Deleted {n} invalid recommendations.")
+                st.rerun()
 
     st.markdown("---")
     st.subheader("Active System Recommendations Ledger (Inline Editable Table)")
@@ -1388,6 +1823,7 @@ with tab9:
                         client=client,
                         messages=[{"role": "user", "content": analysis_prompt}],
                         temperature=0.3,
+                        label="learnings_synthesis",
                     )
                     
                     set_db_learnings(new_synth_learnings)
