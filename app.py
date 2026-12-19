@@ -1831,7 +1831,7 @@ with tab9:
                 if not openrouter_key:
                     st.error("Please provide OpenRouter API Key in the sidebar.")
                 else:
-                    client = OpenAI(base_url="[https://openrouter.ai/api/v1](https://openrouter.ai/api/v1)", api_key=openrouter_key)
+                    client = OpenAI(base_url="https://openrouter.ai/api/v1", api_key=openrouter_key)
                     
                     analysis_prompt = f"""
                     You are an expert Lead Quant Strategist. Analyze our closed trade outcomes and recent audit reports to synthesize robust trading rules and self-reflection learnings for our AI platform.
