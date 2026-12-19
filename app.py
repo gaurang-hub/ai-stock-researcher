@@ -666,7 +666,7 @@ def get_52w_range(ticker: str):
     return None, None
 
 
-def validate_recommendation_levels(action, entry, target, stop_loss, low_52w, high_52w):
+def validate_recommendation_levels(action, entry, target, stop_loss, low_52w, high_52w, since_range=None):
     """Return None if the levels are sane, else a short reason string.
     Entry and stop must lie inside the 52-week range; BUY/WATCH must satisfy stop < entry < target."""
     entry, target, stop_loss = _num(entry) or 0, _num(target) or 0, _num(stop_loss) or 0
@@ -674,7 +674,17 @@ def validate_recommendation_levels(action, entry, target, stop_loss, low_52w, hi
         return "missing/zero entry, target or stop-loss"
     if str(action).upper() in ("BUY", "WATCH") and not (stop_loss < entry < target):
         return f"BUY/WATCH needs stop < entry < target (got {stop_loss}/{entry}/{target})"
-    if low_52w and high_52w:
+    if since_range and since_range[0] and since_range[1]:
+        # Stored rows: entry must have been tradable since the recommendation date. A stop below the period low is
+        # fine (never hit); a stop above the period high is impossible and would register as an instant loss.
+        slo, shi = since_range
+        if not slo * (1 - RANGE_TOLERANCE) <= entry <= shi * (1 + RANGE_TOLERANCE):
+            return f"entry {entry} outside price range since recommendation {slo:.2f}-{shi:.2f}"
+        if stop_loss > shi * (1 + RANGE_TOLERANCE):
+            return f"stop-loss {stop_loss} above the highest price since recommendation ({shi:.2f})"
+        if low_52w and stop_loss < low_52w * (1 - RANGE_TOLERANCE):
+            return f"stop-loss {stop_loss} below the 52w low {low_52w:.2f}"
+    elif low_52w and high_52w:
         lo, hi = low_52w * (1 - RANGE_TOLERANCE), high_52w * (1 + RANGE_TOLERANCE)
         if not lo <= entry <= hi:
             return f"entry {entry} outside 52w range {low_52w:.2f}-{high_52w:.2f}"
@@ -683,11 +693,26 @@ def validate_recommendation_levels(action, entry, target, stop_loss, low_52w, hi
     return None
 
 
-def find_invalid_recommendations(statuses=None):
+def get_range_since(ticker: str, start_date: str):
+    """(low, high) of daily lows/highs from start_date to now, or None if unavailable."""
+    try:
+        h = yf.Ticker(normalize_nse_ticker(ticker)).history(start=str(start_date)[:10])
+        if h is not None and not h.empty:
+            lo, hi = _num(h["Low"].min()), _num(h["High"].max())
+            if lo and hi:
+                return lo, hi
+    except Exception as e:
+        logging.warning(f"Range-since lookup failed for {ticker}: {e}")
+    return None
+
+
+def find_invalid_recommendations(statuses=None, mode="since"):
     """Scan the ledger and return [(id, ticker, status, outcome, reason)] for rows with impossible levels.
-    Rows whose 52w range can't be fetched are checked only for basic sanity (never deleted on missing data)."""
+    mode="since": entry must lie in the price range from the row's date until now (for stored rows).
+    mode="52w": entry and stop must lie in the 52-week range (for freshly saved rows, whose own range is only a day).
+    Rows whose price data can't be fetched get only basic sanity checks (never deleted on missing data)."""
     conn = get_db_connection()
-    q = "SELECT id, ticker, entry, target, stop_loss, status, outcome, reason FROM recommendations"
+    q = "SELECT id, ticker, entry, target, stop_loss, status, outcome, reason, date FROM recommendations"
     params = ()
     if statuses:
         q += f" WHERE status IN ({','.join('?' * len(statuses))})"
@@ -697,12 +722,19 @@ def find_invalid_recommendations(statuses=None):
 
     ranges: dict = {}
     bad = []
-    for rid, ticker, entry, target, sl, status, outcome, reason in rows:
+    since_cache: dict = {}
+    for rid, ticker, entry, target, sl, status, outcome, reason, rec_date in rows:
         if ticker not in ranges:
             ranges[ticker] = get_52w_range(ticker)
         lo, hi = ranges[ticker]
+        since = None
+        if mode == "since" and rec_date:
+            key = (ticker, str(rec_date)[:10])
+            if key not in since_cache:
+                since_cache[key] = get_range_since(ticker, rec_date)
+            since = since_cache[key]
         m = re.match(r"\[(\w+)\]", str(reason or ""))
-        why = validate_recommendation_levels(m.group(1) if m else "BUY", entry, target, sl, lo, hi)
+        why = validate_recommendation_levels(m.group(1) if m else "BUY", entry, target, sl, lo, hi, since)
         if why:
             bad.append((rid, ticker, status, outcome, why))
     return bad
@@ -720,9 +752,9 @@ def delete_recommendations(ids):
     return len(ids)
 
 
-def clean_invalid_recommendations(statuses=None):
+def clean_invalid_recommendations(statuses=None, mode="52w"):
     """Find and delete invalid rows. Returns the list that was removed."""
-    bad = find_invalid_recommendations(statuses)
+    bad = find_invalid_recommendations(statuses, mode)
     delete_recommendations([b[0] for b in bad])
     return bad
 
@@ -1635,7 +1667,7 @@ with tab3:
 
     st.markdown("---")
     st.subheader("🧹 Clean Invalid Recommendations")
-    st.caption("Finds rows whose entry or stop-loss lies outside the stock's 52-week range (or whose levels are zero / out of order). "
+    st.caption("Finds rows whose entry lies outside the price range since the day it was recommended, whose stop-loss is above anything the stock traded at since then (or below its 52-week low), or whose levels are zero / out of order. "
                "These can falsely register as losses. Scan first, review, then delete.")
     if st.button("🔍 Scan for Invalid Recommendations"):
         with st.spinner("Checking every recommendation against its 52-week range..."):
