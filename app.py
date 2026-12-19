@@ -778,9 +778,71 @@ def parse_recommendations_json(text: str) -> list:
     return recs
 
 
+def drop_invalid_level_rows(df):
+    """Remove closed trades whose levels are unusable (zero, or stop/entry/target out of order) so they can't skew win-rate stats."""
+    if df is None or df.empty:
+        return df
+    def ok(r):
+        m = re.match(r"\[(\w+)\]", str(r.get("reason") or ""))
+        return validate_recommendation_levels(m.group(1) if m else "BUY", r.get("entry"), r.get("target"), r.get("stop_loss"), None, None) is None
+    return df[df.apply(ok, axis=1)]
+
+
+def closed_trade_stats(df) -> dict:
+    wins = int(df["outcome"].astype(str).str.contains("Win", na=False).sum()) if df is not None and not df.empty else 0
+    losses = int(df["outcome"].astype(str).str.contains("Loss", na=False).sum()) if df is not None and not df.empty else 0
+    n = wins + losses
+    return {"wins": wins, "losses": losses, "total": n, "win_rate": round(wins / n * 100, 1) if n else None}
+
+
+def recent_recommended_tickers(df, days: int = 14) -> list:
+    """Tickers recommended in the last `days` days (from a recommendations DataFrame with date/ticker columns)."""
+    if df is None or df.empty or "date" not in df:
+        return []
+    cutoff = str(datetime.date.today() - datetime.timedelta(days=days))
+    return sorted({normalize_nse_ticker(t) for t in df.loc[df["date"].astype(str) >= cutoff, "ticker"].dropna()})
+
+
+def analyze_step1_diversity(tickers, recent, portfolio_tickers, min_new=15, min_sectors=6, max_sector_share=0.35) -> dict:
+    """How varied is the Step 1 list? Counts new-vs-recent tickers and sector spread (portfolio holdings excluded)."""
+    recent_set, port = set(recent or []), set(portfolio_tickers or [])
+    candidates = [t for t in tickers if t not in port]
+    sectors: dict = {}
+    for t in candidates:
+        try:
+            sec = ((get_cached_or_live_metrics(t) or {}).get("fundamentals") or {}).get("sector") or "Unknown"
+        except Exception:
+            sec = "Unknown"
+        sectors[sec] = sectors.get(sec, 0) + 1
+    new = [t for t in candidates if t not in recent_set]
+    known = {k: v for k, v in sectors.items() if k != "Unknown"}
+    top_share = (max(known.values()) / len(candidates)) if known and candidates else 0
+    warnings = []
+    if len(new) < min_new:
+        warnings.append(f"Only {len(new)} of {len(candidates)} picks are new (not recommended in the last 14 days); target is {min_new}+.")
+    if len(known) < min_sectors:
+        warnings.append(f"Only {len(known)} distinct sectors; target is {min_sectors}+.")
+    if top_share > max_sector_share:
+        top = max(known, key=known.get)
+        warnings.append(f"{top} is {top_share:.0%} of the list (max {max_sector_share:.0%}).")
+    return {"total": len(candidates), "new": len(new), "repeated": [t for t in candidates if t in recent_set],
+            "sectors": sectors, "warnings": warnings}
+
+
+def split_report_and_json(text: str):
+    """(markdown report without the JSON block, raw json block or '')."""
+    m = re.search(r"```json\s*\{.*?\}\s*```", text or "", re.DOTALL | re.IGNORECASE)
+    if not m:
+        return (text or "").strip(), ""
+    return (text[:m.start()] + text[m.end():]).strip(), m.group(0)
+
+
+STORABLE_ACTIONS = ("BUY", "WATCH")
+
+
 def save_recommendations(recs_list, user_confidence, checklist_passed) -> dict:
     """Validate, dedupe and store recommendations. Returns counts and per-item messages."""
-    res = {"inserted": 0, "updated": 0, "reconfirmed": 0, "rejected": [], "cooldown": [], "removed": []}
+    res = {"inserted": 0, "updated": 0, "reconfirmed": 0, "rejected": [], "cooldown": [], "removed": [], "skipped_actions": []}
     today = datetime.date.today()
     today_str = str(today)
     conn = get_db_connection()
@@ -798,6 +860,9 @@ def save_recommendations(recs_list, user_confidence, checklist_passed) -> dict:
         change_notes = str(r.get("change_notes", "Initial or unchanged") or "Initial or unchanged")
         cap = str(r.get("cap", "Large-Cap") or "Large-Cap")
 
+        if action not in STORABLE_ACTIONS:
+            res["skipped_actions"].append(f"{ticker}: {action} (only BUY/WATCH entries are stored)")
+            continue
         lo52, hi52 = get_52w_range(ticker)
         bad = validate_recommendation_levels(action, entry, target, stop_loss, lo52, hi52)
         if bad:
@@ -862,6 +927,7 @@ def show_save_summary(res: dict):
     )
     for label, key in (("Rejected (invalid levels / duplicates)", "rejected"),
                        ("Skipped (cool-down after recent closure)", "cooldown"),
+                       ("Not stored (non-entry actions)", "skipped_actions"),
                        ("Removed by post-save cleanup", "removed")):
         if res[key]:
             st.warning(f"{label}: {len(res[key])}\n- " + "\n- ".join(res[key]))
@@ -962,13 +1028,21 @@ RULES:
 1. Never decide on RSI alone: cross-check trend (EMA stack), volume confirmation, MACD, support/resistance, news and fundamentals.
 2. Size stops and targets from ATR and support/resistance, not flat percentages. Quote the R:R you computed.
 3. If a field is in data_gaps, say so and lower conviction; do NOT assume values.
-4. Review each portfolio holding: SELL / TRIM / HOLD. Then give BUY / WATCH ideas."""
+4. Review each portfolio holding in the report: SELL / TRIM / HOLD.
+5. LEARNINGS and the mandate are guidance, not hard filters. Do not reject a ticker only because it misses one threshold; weigh the whole picture and state the caveat.
+6. Recommend ONLY tickers that genuinely qualify. Return UP TO 15 (aim for a mix of Short-Term, Medium-Term and Long-Term, spread across sectors); fewer is fine. Never pad the list or force a count.
+7. At most ONE entry per ticker: pick its single best horizon.
+8. JSON actions: BUY (actionable now), WATCH (wait for a better entry), or AVOID (explicitly reject; entry/target/stop may be 0). Portfolio SELL/TRIM/HOLD go in the report only.
+9. Do NOT show your reasoning or scratch work. No step-by-step deliberation, only conclusions."""
     if structured:
         base += """
-5. Issue at least 15 opportunities: Short-Term (5), Medium-Term (5), Long-Term (5).
 
-OUTPUT: a concise Markdown report (AI Self-Reflection & Audit Integration; Portfolio Actions; New Opportunities with catalysts and data caveats), then at the very end a fenced ```json block:
-{"recommendations":[{"action":"BUY","ticker":"SYMBOL.NS","cap":"Large-Cap","horizon":"Medium-Term (6 Months)","entry":0,"target":0,"stop_loss":0,"news_catalyst":"...","reason":"...","change_notes":"None or update vs previous."}]}"""
+OUTPUT FORMAT (in this exact order):
+FIRST, the fenced ```json block (this is mandatory and must come first):
+```json
+{"recommendations":[{"action":"BUY","ticker":"SYMBOL.NS","cap":"Large-Cap","horizon":"Medium-Term (6 Months)","entry":0,"target":0,"stop_loss":0,"news_catalyst":"...","reason":"one or two sentences","change_notes":"None or update vs previous."}]}
+```
+THEN a concise Markdown report under 400 words: AI Self-Reflection & Audit Integration; Portfolio Actions; New Opportunities with catalysts and data caveats."""
     else:
         base += "\n\nOUTPUT: for each ticker give Verdict, Entry, Stop Loss, Target, R:R, and one line of reasoning. Be concise."
     return base
@@ -1085,43 +1159,65 @@ def render_llm_usage():
         st.dataframe(pd.DataFrame(log).iloc[::-1], use_container_width=True)
 
 
+def is_degenerate_text(text: str) -> bool:
+    """True if the output is a repetition loop (same line over and over)."""
+    lines = [l.strip() for l in (text or "").splitlines() if l.strip()]
+    if len(lines) < 20:
+        return False
+    top = max(set(lines), key=lines.count)
+    return lines.count(top) >= 15 and lines.count(top) / len(lines) > 0.25
+
+
+def has_recommendations_json(text: str) -> bool:
+    try:
+        parse_recommendations_json(text)
+        return True
+    except Exception:
+        return False
+
+
 def call_openrouter_free(
     client: OpenAI,
     messages: list,
     temperature: float = 0.5,
     retries: int = 3,
     label: str = "llm",
+    validator=None,
+    max_tokens: int | None = None,
 ) -> tuple[str, str]:
-    """Call openrouter/free with retry handling for intermittent empty free-model responses."""
+    """Call openrouter/free, retrying on empty, truncated, looping or invalid responses.
+    `validator(text) -> bool` rejects responses that lack the required content (e.g. the JSON block).
+    Only the model's real `content` is used; leaked reasoning is never returned as the answer."""
     last_err = "openrouter/free returned an empty response."
     for attempt in range(1, retries + 1):
         try:
-            resp = client.chat.completions.create(
-                model="openrouter/free",
-                messages=messages,
-                temperature=temperature,
-            )
+            kwargs = {"model": "openrouter/free", "messages": messages, "temperature": temperature}
+            if max_tokens:
+                kwargs["max_tokens"] = max_tokens
+            resp = client.chat.completions.create(**kwargs)
             if resp and getattr(resp, "choices", None):
                 msg = getattr(resp.choices[0], "message", None)
+                finish_reason = getattr(resp.choices[0], "finish_reason", "unknown")
                 text = (getattr(msg, "content", None) or "").strip()
                 if not text:
-                    reasoning_fallback = getattr(msg, "reasoning", None) or getattr(msg, "reasoning_content", None) or ""
-                    if isinstance(reasoning_fallback, str) and reasoning_fallback.strip():
-                        text = reasoning_fallback.strip()
-                if text:
+                    last_err = f"openrouter/free returned no final content (finish_reason={finish_reason}); it may have run out of tokens while reasoning."
+                elif is_degenerate_text(text):
+                    last_err = "openrouter/free returned a repetition loop."
+                elif validator and not validator(text):
+                    last_err = f"openrouter/free response failed validation (finish_reason={finish_reason}); required content missing."
+                else:
                     used_model = getattr(resp, "model", "openrouter/free") or "openrouter/free"
                     try:
                         record_llm_usage(label, resp, messages, used_model)
                     except Exception as e:
                         logging.warning(f"Usage tracking failed: {e}")
                     return text, used_model
-                finish_reason = getattr(resp.choices[0], "finish_reason", "unknown")
-                last_err = f"openrouter/free returned an empty response (finish_reason={finish_reason})."
             else:
                 last_err = "openrouter/free returned no choices."
         except Exception as e:
             last_err = f"openrouter/free error: {e}"
 
+        logging.warning(f"[{label}] attempt {attempt}/{retries} failed: {last_err}")
         if attempt < retries:
             time.sleep(1.2 * attempt)
 
@@ -1183,9 +1279,10 @@ with tab1:
                     conn,
                 )
                 completed_trades = pd.read_sql_query(
-                    "SELECT ticker, outcome, reason FROM recommendations WHERE status = 'Closed'",
+                    "SELECT ticker, entry, target, stop_loss, outcome, reason FROM recommendations WHERE status = 'Closed'",
                     conn,
                 )
+                completed_trades = drop_invalid_level_rows(completed_trades)
                 port_rows = conn.execute("SELECT ticker, qty, buy_price FROM portfolio").fetchall()
                 conn.close()
 
@@ -1193,6 +1290,9 @@ with tab1:
                     {"ticker": normalize_nse_ticker(r[0]), "qty": r[1], "buy_price": r[2]}
                     for r in port_rows
                 ]
+
+                recent_tickers = recent_recommended_tickers(recent_recs_df, 14)
+                st.session_state["step1_recent_tickers"] = recent_tickers
 
                 # AUTO-ANALYZE WIN/LOSS AUDIT DATA & UPDATE LEARNINGS (ONCE PER DAY)
                 if not completed_trades.empty:
@@ -1202,7 +1302,7 @@ with tab1:
 
                     today_tag = f"[Auto-Analysis {datetime.date.today()}]:"
                     analysis_line = (
-                        f"{today_tag} Total Closed Trades: {len(completed_trades)} "
+                        f"{today_tag} Total Closed Trades (valid levels only): {len(completed_trades)} "
                         f"| Wins: {wins} | Losses: {losses} | Win Rate: {win_rate:.1f}%. "
                         f"Prioritize setups matching winning patterns and avoid characteristics of closed losses."
                     )
@@ -1215,7 +1315,7 @@ with tab1:
                 compacted_headlines = compact_news_headlines_via_llm(client, all_headlines)
                 learnings_digest = llm_digest(
                     client, db_learnings, "learnings", 1500,
-                    "Condense these trading learnings into the key actionable win/loss rules and patterns to repeat or avoid.",
+                    "Condense these trading learnings into short, general process lessons (risk-reward, stop placement, overextension, data gaps, sizing). Drop any ticker or sector names and any numeric screening thresholds; do not turn them into hard filters.",
                 )
                 st.session_state["step1_news"] = compacted_headlines
                 st.session_state["step1_learnings_digest"] = learnings_digest
@@ -1236,6 +1336,7 @@ with tab1:
                     "current_portfolio": current_portfolio,
                     "news_headlines": compacted_headlines,
                     "previous_active_recommendations": recent_recs_df.head(30).to_dict(orient="records"),
+                    "recently_recommended_14d": recent_tickers,
                 }
                 st.session_state.debug_logs["step1_payload"] = payload_step1
 
@@ -1248,11 +1349,13 @@ with tab1:
 3. **AI Self-Reflection Learnings (digest)**: {learnings_digest}
 4. **User's Existing Portfolio Holdings**: {json.dumps(current_portfolio, separators=(',', ':'))}
 5. **News Headlines Corpus**: {json.dumps(compacted_headlines, separators=(',', ':'))}
+6. **Recently Recommended (last 14 days)**: {json.dumps(recent_tickers, separators=(',', ':'))}
 
                 ### STEP 1 TASK & INSTRUCTIONS:
                 Using your financial analysis and the news corpus provided above:
-- Identify **15 promising Indian NSE stock tickers** across diverse sectors (banking, IT, pharma, auto, consumer, infrastructure, mid-caps, and small-caps) that represent strong BUY opportunities.
+- Identify **25 promising Indian NSE stock tickers** across diverse sectors (banking, IT, pharma, auto, consumer, infrastructure, mid-caps, and small-caps) that represent strong BUY opportunities.
 - **STRICT DIVERSITY RULE**: Do NOT just output the same 15 standard large-caps every time. Actively scan the news headlines for fresh earnings surprises, regulatory tailwinds, volume breakouts, or sectoral momentum, and select unique tickers.
+- **DIVERSITY REQUIREMENTS**: at least 15 of the 25 tickers must NOT appear in "Recently Recommended". Spread the list across at least 6 different sectors (e.g. banks/NBFCs, IT, pharma/healthcare, auto, FMCG/consumer, energy/power, metals/materials, capital goods/defence/infra, chemicals, telecom/media, realty), with no sector above ~35% of the list. A recently recommended ticker may repeat only for a fresh, specific catalyst in today's news. Treat the learnings as process lessons, never as a list of preferred stocks or sectors.
 - Include ALL tickers currently in the **User's Existing Portfolio Holdings**.
 - Output valid Yahoo Finance NSE symbols ending in `.NS` (e.g., `ASHOKLEY.NS`, `OLAELEC.NS`, `TCS.NS`, `RELIANCE.NS`).
 
@@ -1270,6 +1373,8 @@ with tab1:
                     messages=[{"role": "user", "content": step1_prompt}],
                     temperature=0.6,
                     label="step1_tickers",
+                    validator=lambda t: bool(re.search(r"\b[A-Z0-9&-]{2,20}\.NS\b", t.upper())),
+                    max_tokens=6000,
                 )
                 st.session_state.debug_logs["step1_model"] = step1_model_used
 
@@ -1333,6 +1438,15 @@ with tab1:
                 step1_live_prices = {t: get_live_nse_price(t) for t in extracted_tickers}
                 st.session_state["step1_live_prices"] = step1_live_prices
 
+                status_text.markdown("🔎 Checking sector spread and repeat picks...")
+                try:
+                    st.session_state["step1_diversity"] = analyze_step1_diversity(
+                        extracted_tickers, recent_tickers, portfolio_tickers
+                    )
+                except Exception as e:
+                    logging.warning(f"Diversity check failed: {e}")
+                    st.session_state["step1_diversity"] = None
+
                 progress_bar.progress(100)
                 status_text.success(
                     f"Step 1 complete: {len(extracted_tickers)} tickers selected. "
@@ -1353,6 +1467,19 @@ with tab1:
         else:
             st.warning("No Step 1 analysis text was returned by the model.")
         st.write(f"**Tickers Requested by AI:** `{', '.join(st.session_state.step1_tickers)}`")
+
+        div = st.session_state.get("step1_diversity")
+        if div:
+            st.markdown("#### 🎯 Step 1 Diversity Check")
+            st.caption(f"{div['new']} of {div['total']} picks are new vs the last 14 days; {len(div['sectors'])} sectors.")
+            st.dataframe(pd.DataFrame(sorted(div["sectors"].items(), key=lambda kv: -kv[1]), columns=["Sector", "Tickers"]),
+                         use_container_width=True)
+            if div["repeated"]:
+                st.caption("Repeated from the last 14 days: " + ", ".join(div["repeated"]))
+            for w in div["warnings"]:
+                st.warning(w + " Consider re-running Step 1.")
+            if not div["warnings"]:
+                st.success("List is varied enough across sectors and new names.")
 
         if st.session_state.get("step1_live_prices"):
             st.markdown("#### 📈 Step 1 Live Price Check")
@@ -1403,9 +1530,15 @@ with tab1:
                         messages=[{"role": "user", "content": step2_prompt}],
                         temperature=0.3,
                         label="step2_recommendations",
+                        validator=has_recommendations_json,
+                        max_tokens=9000,
                     )
                     st.markdown("### 📋 Final AI Trade Recommendations")
-                    st.markdown(final_rep)
+                    report_md, json_block = split_report_and_json(final_rep)
+                    st.markdown(report_md)
+                    if json_block:
+                        with st.expander("Raw recommendations JSON"):
+                            st.markdown(json_block)
 
                     try:
                         show_save_summary(save_recommendations(parse_recommendations_json(final_rep), user_confidence, checklist_passed))
@@ -1833,24 +1966,39 @@ with tab9:
                 else:
                     client = OpenAI(base_url="https://openrouter.ai/api/v1", api_key=openrouter_key)
                     
+                    valid_closed = drop_invalid_level_rows(closed_df)
+                    stats = closed_trade_stats(valid_closed)
+                    stats_line = (
+                        f"Closed trades with valid levels: {stats['total']} | Wins: {stats['wins']} | "
+                        f"Losses: {stats['losses']} | Win rate: {stats['win_rate'] if stats['win_rate'] is not None else 'n/a'}%"
+                    )
+                    audit_text = "\n".join(f"[{r.date_str}] {str(r.report_markdown)[:1200]}" for r in audit_df.head(2).itertuples()) if not audit_df.empty else "No audit reports yet."
+
                     analysis_prompt = f"""
-                    You are an expert Lead Quant Strategist. Analyze our closed trade outcomes and recent audit reports to synthesize robust trading rules and self-reflection learnings for our AI platform.
-                    
-                    ### Closed Trades History:
-                    {closed_df.to_string(index=False) if not closed_df.empty else "No closed trades yet."}
-                    
-                    ### Recent Audit Reports:
-                    {audit_df.to_string(index=False) if not audit_df.empty else "No audit reports yet."}
-                    
+                    You are a Lead Quant Strategist writing process lessons for an AI trading platform.
+
+                    ### Closed Trades (valid levels only; Active/Pending trades are NOT results):
+                    {stats_line}
+                    {valid_closed.to_string(index=False) if not valid_closed.empty else "No closed trades yet."}
+
+                    ### Recent Audit Report Excerpts (context only):
+                    {audit_text}
+
                     ### Task:
-                    Synthesize clean, professional Markdown notes summarizing:
-                    1. Key winning patterns (sectors, risk-reward ratios, indicators that worked).
-                    2. Common failure modes or loss patterns to avoid.
-                    3. Strict quantitative rules for future trade entries and stop-losses.
-                    
-                    Return ONLY the synthesized Markdown content.
+                    Write concise Markdown (max ~350 words) with:
+                    1. What the closed trades say about risk-reward, stop placement, overextension, volume confirmation and data gaps.
+                    2. Common failure modes to avoid.
+                    3. General process rules for entries and stops, with a recommended range for risk-reward.
+
+                    ### Hard constraints:
+                    - Do NOT name any ticker, company or sector as a winner, loser or preference.
+                    - Do NOT set numeric screening thresholds (no 'score >= 80', 'D/E <= 1', 'RSI between' etc.); describe the principle instead.
+                    - Only state a pattern if at least 3 closed trades support it; otherwise write 'insufficient sample'.
+                    - Include the statistics line above verbatim and do not invent other statistics.
+
+                    Return ONLY the Markdown.
                     """
-                    
+
                     new_synth_learnings, _ = call_openrouter_free(
                         client=client,
                         messages=[{"role": "user", "content": analysis_prompt}],
@@ -1864,6 +2012,28 @@ with tab9:
                     st.rerun()
             except Exception as e:
                 st.error(f"Error auto-generating learnings: {e}")
+
+    with st.expander("♻️ Reset learnings & recompute stats"):
+        st.caption("Replaces the stored learnings text with a clean baseline: win/loss stats recomputed from closed trades "
+                   "that have valid levels only. Clean invalid recommendations first (Recommendations tab), then reset.")
+        confirm_reset = st.checkbox("I understand this replaces the current learnings text", key="confirm_reset_learnings")
+        if st.button("♻️ Reset learnings now", disabled=not confirm_reset):
+            try:
+                conn = get_db_connection()
+                cdf = pd.read_sql_query("SELECT ticker, entry, target, stop_loss, outcome, reason FROM recommendations WHERE status = 'Closed'", conn)
+                conn.close()
+                st_ = closed_trade_stats(drop_invalid_level_rows(cdf))
+                baseline = (
+                    "# AI Quantitative Learnings\n"
+                    f"[Reset {datetime.date.today()}]: Closed trades with valid levels: {st_['total']} | Wins: {st_['wins']} | "
+                    f"Losses: {st_['losses']} | Win rate: {st_['win_rate'] if st_['win_rate'] is not None else 'n/a'}%.\n"
+                    "Sample is small; treat as process lessons only, not as preferred tickers or sectors."
+                )
+                set_db_learnings(baseline)
+                st.success("Learnings reset. Use 'Auto-Generate Learnings' to rebuild them.")
+                st.rerun()
+            except Exception as e:
+                st.error(f"Reset failed: {e}")
 
     updated_learnings = st.text_area("Edit Learnings & Rules for AI Memory", value=current_learnings, height=300)
     if st.button("💾 Save Learnings Manually"):
