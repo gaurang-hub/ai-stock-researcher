@@ -1184,16 +1184,20 @@ def call_openrouter_free(
     label: str = "llm",
     validator=None,
     max_tokens: int | None = None,
+    low_reasoning: bool = False,
 ) -> tuple[str, str]:
     """Call openrouter/free, retrying on empty, truncated, looping or invalid responses.
     `validator(text) -> bool` rejects responses that lack the required content (e.g. the JSON block).
     Only the model's real `content` is used; leaked reasoning is never returned as the answer."""
     last_err = "openrouter/free returned an empty response."
+    hint_reasoning = low_reasoning  # ask reasoning models to think briefly; dropped if the provider rejects it
     for attempt in range(1, retries + 1):
         try:
             kwargs = {"model": "openrouter/free", "messages": messages, "temperature": temperature}
             if max_tokens:
                 kwargs["max_tokens"] = max_tokens
+            if hint_reasoning:
+                kwargs["extra_body"] = {"reasoning": {"effort": "low"}}
             resp = client.chat.completions.create(**kwargs)
             if resp and getattr(resp, "choices", None):
                 msg = getattr(resp.choices[0], "message", None)
@@ -1216,6 +1220,8 @@ def call_openrouter_free(
                 last_err = "openrouter/free returned no choices."
         except Exception as e:
             last_err = f"openrouter/free error: {e}"
+            if hint_reasoning and "connection" not in str(e).lower():
+                hint_reasoning = False  # retry once without the reasoning hint
 
         logging.warning(f"[{label}] attempt {attempt}/{retries} failed: {last_err}")
         if attempt < retries:
@@ -1374,7 +1380,7 @@ with tab1:
                     temperature=0.6,
                     label="step1_tickers",
                     validator=lambda t: bool(re.search(r"\b[A-Z0-9&-]{2,20}\.NS\b", t.upper())),
-                    max_tokens=6000,
+                    low_reasoning=True,
                 )
                 st.session_state.debug_logs["step1_model"] = step1_model_used
 
@@ -1531,7 +1537,7 @@ with tab1:
                         temperature=0.3,
                         label="step2_recommendations",
                         validator=has_recommendations_json,
-                        max_tokens=9000,
+                        low_reasoning=True,
                     )
                     st.markdown("### 📋 Final AI Trade Recommendations")
                     report_md, json_block = split_report_and_json(final_rep)
